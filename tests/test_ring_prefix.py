@@ -74,6 +74,19 @@ class TestRingPrefix(TestCase):
 
 
 class TestRingSlotPool(TestCase):
+    def test_cache_miss_preserves_the_longer_idle_prefix(self):
+        pool = RingSlotPool(16, 2)
+        long = SimpleNamespace(request_id="long", num_tokens=1033, block_hashes=list(range(64)))
+        short = SimpleNamespace(request_id="short", num_tokens=265, block_hashes=list(range(64, 80)))
+        for request in (long, short):
+            pool.scheduled(request, request.num_tokens, request.num_tokens, 0)
+            pool.finish(request.request_id, request.num_tokens, request.block_hashes)
+
+        incoming = SimpleNamespace(request_id="incoming", num_tokens=32, block_hashes=[80, 81])
+        pool.scheduled(incoming, 32, 32, 0)
+        self.assertEqual(pool.limit(long.block_hashes, 1032, 1033), 1024)
+        self.assertEqual(pool.limit(short.block_hashes, 264, 265), 0)
+
     def test_active_slot_exclusion_and_salted_reuse(self):
         pool = RingSlotPool(16, 2)
         a = SimpleNamespace(request_id="a", num_tokens=1033, block_hashes=list(range(65)))

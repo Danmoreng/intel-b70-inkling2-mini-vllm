@@ -81,7 +81,8 @@ class RingSlotPool:
                 if slot is None:
                     raise RuntimeError("KV prefix hit has no available matching ring history")
             else:
-                slot = self.idle[0]
+                # Replacing the shortest reusable prefix limits work on a later miss.
+                slot = min(self.idle, key=lambda s: len(self.histories[s].hashes))
                 self.histories[slot] = RingPrefix(self.histories[slot].hash_tokens)
             self.idle.remove(slot)
             self.active[owner] = slot
