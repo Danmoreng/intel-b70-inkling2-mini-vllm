@@ -79,9 +79,15 @@ class PrefillBank:
 
         self.a, self.b = rms_norm(first), rms_norm(last)
         self.queries = queries.shape[0]
-        scores = torch.stack(
-            [torch.nn.functional.linear(state, queries) for state in (self.a, self.b)], dim=-1
-        )
+        # The narrow FP32 GEMM can choose a nondeterministic reduction on
+        # XPU for a partial prefill chunk. Restrict the flag to these two
+        # oneDNN submissions and preserve the caller's other precision flags.
+        with torch.backends.mkldnn.flags(
+            enabled=None, deterministic=True, allow_tf32=None, fp32_precision=None,
+        ):
+            first_scores = torch.nn.functional.linear(self.a, queries)
+            last_scores = torch.nn.functional.linear(self.b, queries)
+        scores = torch.stack((first_scores, last_scores), dim=-1)
         self.probabilities = scores.softmax(-1)
 
     def __getitem__(self, layer):
