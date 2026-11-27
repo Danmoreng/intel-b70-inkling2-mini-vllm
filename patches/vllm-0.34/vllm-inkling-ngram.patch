@@ -1,0 +1,106 @@
+--- a/v1/worker/gpu/spec_decode/ngram/speculator.py
++++ b/v1/worker/gpu/spec_decode/ngram/speculator.py
+@@ -31,6 +31,7 @@
+     MAX_N: tl.constexpr,
+     MAX_N_PO2: tl.constexpr,
+     BLOCK_L: tl.constexpr,
++    MIN_CONTINUATION: tl.constexpr,
+ ):
+     b = tl.program_id(0).to(tl.int64)
+     blk = tl.program_id(1).to(tl.int64)
+@@ -45,7 +46,7 @@
+ 
+     # Ineligible rows, and blocks fully past the last candidate match
+     # position, write 0 and exit.
+-    if not (eligible_row & (blk * BLOCK_L <= seq_len - MIN_N - 1)):
++    if not (eligible_row & (blk * BLOCK_L <= seq_len - MIN_N - MIN_CONTINUATION)):
+         tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
+         return
+ 
+@@ -67,7 +68,7 @@
+     best_score = tl.zeros([BLOCK_L], dtype=tl.int64)
+ 
+     for n_iter in tl.static_range(MIN_N, MAX_N + 1):
+-        max_pos_n = seq_len - n_iter - 1
++        max_pos_n = seq_len - n_iter - MIN_CONTINUATION
+         match = (pos >= 0) & (pos <= max_pos_n)
+         for j in tl.static_range(0, n_iter):
+             tok = tl.load(
+@@ -94,7 +95,6 @@
+     idx_mapping_ptr,  # *int64  [B]
+     total_len_ptr,  # *int32  [max_num_reqs]
+     num_sampled_ptr,  # *int32  [B]
+-    last_sampled_ptr,  # *int64  [max_num_reqs]
+     scratch_ptr,  # *int64  [B, scratch_stride]
+     scratch_stride,
+     drafts_ptr,  # *int64  [B, K]  (output)
+@@ -121,7 +121,6 @@
+ 
+     seq_len = tl.load(total_len_ptr + req_state_idx).to(tl.int64)
+     num_sampled = tl.load(num_sampled_ptr + b)
+-    last_tok = tl.load(last_sampled_ptr + req_state_idx)
+ 
+     has_match = score > 0
+     s1 = score - 1
+@@ -142,9 +141,8 @@
+         mask=slot_valid,
+         other=0,
+     ).to(tl.int64)
+-    # Invalid slots fall back to the last sampled token; they are verified as
+-    # ordinary (rejectable) drafts, so the fill value only affects efficiency.
+-    out = tl.where(slot_valid, gathered, last_tok)
++    # The synchronous scheduler can handle variable draft widths.
++    out = tl.where(slot_valid, gathered, -1)
+     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_in_range)
+ 
+ 
+@@ -231,14 +229,21 @@
+         num_speculative_tokens: int | None = None,
+     ) -> torch.Tensor:
+         num_reqs = input_batch.num_reqs
+-        if dummy_run:
++        if dummy_run or num_reqs == 0:
+             return self.drafts[:num_reqs]
+ 
+         req_states = self.req_states
+         token_ids = req_states.all_token_ids.gpu
+         idx_mapping = input_batch.idx_mapping
+ 
+-        _ngram_scan_kernel[(num_reqs, self.n_blocks)](
++        # Reuse the runner's CPU length bound and allow for the new sample.
++        # This avoids launching work for the unused tail of the context limit.
++        upper = min(
++            self.max_model_len,
++            int(input_batch.seq_lens_cpu_upper_bound.max().item()) + 1,
++        )
++        num_blocks = max(1, triton.cdiv(upper, self.block_l))
++        _ngram_scan_kernel[(num_reqs, num_blocks)](
+             token_ids,
+             token_ids.stride(0),
+             idx_mapping,
+@@ -251,6 +256,7 @@
+             self.max_n,
+             max(1, triton.next_power_of_2(self.max_n)),
+             self.block_l,
++            self.num_speculative_steps,
+             num_warps=4,
+             num_stages=2,
+         )
+@@ -261,15 +267,14 @@
+             idx_mapping,
+             req_states.total_len.gpu,
+             num_sampled,
+-            last_sampled.view(-1),
+             self.scratch,
+             self.scratch.stride(0),
+             self.drafts,
+             self.max_model_len,
+-            self.n_blocks,
++            num_blocks,
+             self.num_speculative_steps,
+             max(1, triton.next_power_of_2(self.num_speculative_steps)),
+-            max(1, triton.next_power_of_2(self.n_blocks)),
++            max(1, triton.next_power_of_2(num_blocks)),
+             num_warps=2,
+             num_stages=1,
+         )

@@ -68,6 +68,25 @@ and oneDNN operators. It copies the version-specific Inkling patches into a
 separate working directory and uses 16-token KV pages to match the 0.33 profile.
 Set `INKLING2_VLLM_VERSION=0.33` to select the vLLM installed in the base image.
 
+### GPU n-gram drafts for copying code
+
+The `ngram` profile selects vLLM 0.34 and looks for a 12-token suffix match
+with at least seven existing continuation tokens. It finds the match on the GPU
+and verifies the proposals with the target model. When there is no match the
+request advances by ordinary target decoding. This profile is intended for
+copy-heavy requests. The coding launcher defaults to adaptive DSpark.
+
+In the 180 W B70 source-copy replay, n-gram decoding rose from 129.7 to 158.2
+output tokens/s at 16.5K input and from 120.4 to 140.5 at 96.6K input. All four
+paired 1,024-token copy outputs matched. On ordinary coding replays, throughput
+fell by 13% to 38%.
+
+```bash
+bash scripts/prepare-vllm-034.sh
+INKLING2_MAX_SEQS=2 INKLING2_PREFILL_PROFILE=optimized \
+  bash scripts/serve-coding-agent.sh ngram
+```
+
 Select your render node when it differs from the reference PCI address
 (`0000:03:00.0`):
 

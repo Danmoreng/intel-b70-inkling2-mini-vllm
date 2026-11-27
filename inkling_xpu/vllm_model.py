@@ -97,6 +97,12 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
             if not self.arbitrary_rows:
                 raise ValueError("Adaptive DSpark requires FP8 KV and both target XMX attention kernels")
             self.capture_rows.update(range(2, spec.num_speculative_tokens + 1))
+        if os.environ.get("INKLING2_VLLM_NGRAM") == "1":
+            if spec is None or spec.method != "ngram_gpu" or not 1 <= spec.num_speculative_tokens <= 7:
+                raise ValueError("Inkling GPU n-gram drafting supports one to seven proposals")
+            if not self.arbitrary_rows or vllm_config.scheduler_config.async_scheduling:
+                raise ValueError("Inkling GPU n-gram drafting requires synchronous FP8 XMX verification")
+            self.capture_rows.update(range(2, spec.num_speculative_tokens + 2))
         self.max_context = vllm_config.model_config.max_model_len
         self.checkpoint = checkpoint
         self.logit_cap = self.tc["final_logit_softcapping"]

@@ -34,6 +34,11 @@ case "$version" in
         ;;
     *) echo "Unsupported INKLING2_VLLM_VERSION: $version" >&2; exit 2 ;;
 esac
+ngram=${INKLING2_VLLM_NGRAM:-0}
+if [[ $ngram == 1 && ( $version != 0.34 || ${INKLING2_VLLM_DSPARK:-0} == 1 || ${INKLING2_RING_PREFIX:-0} != 1 ) ]]; then
+    echo "GPU n-gram drafting requires vLLM 0.34 and synchronous prefix reuse." >&2
+    exit 2
+fi
 lab_work="/lab/${work#"$PWD"/}"
 name=inkling2-vllm-exl3
 
@@ -195,6 +200,17 @@ if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
     verification=${INKLING2_DSPARK_VERIFICATION:-standard}
     case "$verification" in standard|block) ;; *) exit 2;; esac
     spec_args+=(--speculative-config "{\"method\":\"$spec_method\"$spec_model,\"num_speculative_tokens\":$width,\"draft_sample_method\":\"$draft_sampling\",\"rejection_sample_method\":\"$verification\"}")
+elif [[ $ngram == 1 ]]; then
+    mkdir -p "$work/v2"
+    files=(v1/worker/gpu/spec_decode/{utils,ngram/speculator}.py)
+    copy_vllm_files "$work/v2" "${files[@]}"
+    apply_vllm_patch "$work/v2" vllm-inkling-adaptive-draft.patch
+    apply_vllm_patch "$work/v2" vllm-inkling-ngram.patch
+    for file in "${files[@]}"; do
+        spec_mounts+=(--mount "type=bind,source=$work/v2/$file,target=$base/$file,readonly")
+    done
+    spec_mounts+=(--env INKLING2_VLLM_NGRAM=1)
+    spec_args+=(--speculative-config '{"method":"ngram_gpu","num_speculative_tokens":7,"prompt_lookup_min":12,"prompt_lookup_max":12,"draft_sample_method":"greedy","rejection_sample_method":"standard"}')
 fi
 
 if [[ ${INKLING2_AGENT_TOOLS:-0} == 1 ]]; then

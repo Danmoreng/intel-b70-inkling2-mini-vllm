@@ -9,6 +9,7 @@ case "$INKLING2_MAX_SEQS" in
 esac
 case "$mode" in
     dspark)
+        export INKLING2_VLLM_NGRAM=0
         export INKLING2_VLLM_DSPARK=1 INKLING2_EXL3_SMALL_DPAS=1 INKLING2_DRAFT_Q8_HEAD=1 INKLING2_DRAFT_REFERENCE_MATH=1
         export INKLING2_DSPARK_ADAPTIVE=${INKLING2_DSPARK_ADAPTIVE:-1}
         export INKLING2_DRAFT_MAX=${INKLING2_DRAFT_MAX:-7}
@@ -18,13 +19,17 @@ case "$mode" in
         esac
         export INKLING2_DSPARK_LONG_SPLITS=${INKLING2_DSPARK_LONG_SPLITS:-1}
         ;;
-    ordinary) export INKLING2_VLLM_DSPARK=0 ;;
-    *) echo "Usage: $0 [dspark|ordinary] [vLLM arguments...]" >&2; exit 2 ;;
+    ngram)
+        export INKLING2_VLLM_DSPARK=0 INKLING2_VLLM_NGRAM=1 INKLING2_EXL3_SMALL_DPAS=1
+        export INKLING2_VLLM_VERSION=${INKLING2_VLLM_VERSION:-0.34}
+        ;;
+    ordinary) export INKLING2_VLLM_DSPARK=0 INKLING2_VLLM_NGRAM=0 ;;
+    *) echo "Usage: $0 [dspark|ngram|ordinary] [vLLM arguments...]" >&2; exit 2 ;;
 esac
 if (( $# )); then shift; fi
 case ${INKLING2_PREFILL_PROFILE:-reference} in
     optimized)
-        if [[ $mode == dspark ]]; then
+        if [[ $mode != ordinary ]]; then
             export INKLING2_DSPARK_VERIFY_TUNING=${INKLING2_DSPARK_VERIFY_TUNING:-1}
         fi
         export INKLING2_EXL3_PREFILL_MIN=${INKLING2_EXL3_PREFILL_MIN:-48}
