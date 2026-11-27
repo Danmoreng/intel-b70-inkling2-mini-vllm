@@ -72,6 +72,7 @@ class InklingDraft:
             self.draft_norms = torch.stack([*norms, self.w["markov_head.dflare_norm.weight"]]).float()
         else:
             self.draft_mix_norm = None
+        self.prefill_mix_taps = os.environ.get("INKLING2_DRAFT_PREFILL_TAPS", "0") == "1"
         self.warmed = set()
         self.max_context = max_context
         self.kv = []
@@ -204,7 +205,12 @@ class InklingDraft:
         # The local and recurrent rings have slack for a whole verification
         # block. Rejected rows are past the next committed boundary and get overwritten.
         fused = None
-        if self.draft_mix_norm is not None and len(positions) <= 8:
+        mix_prefill = self.prefill_mix_taps and len(positions) >= 128 and self.draft_mix_norm is not None
+        if mix_prefill:
+            from .draft_prefill import mix_context_taps
+
+            features = tuple(x.contiguous() for x in features)
+        elif self.draft_mix_norm is not None and len(positions) <= 8:
             fused = self.draft_mix_norm(*features, self.mix, self.draft_norms)
         else:
             sources = torch.stack(features, dim=1).float()
@@ -214,6 +220,8 @@ class InklingDraft:
             limit = self.capacities[i] or len(positions)
             if fused is not None:
                 mixed = fused[i, -limit:]
+            elif mix_prefill:
+                mixed = norm(mix_context_taps(features, self.mix, i, limit), self.w[p + "dflare_norm.weight"])
             else:
                 src = sources[-limit:]
                 mixed = norm((src * self.mix[i, :, None]).sum(1), self.w[p + "dflare_norm.weight"])
@@ -231,7 +239,10 @@ class InklingDraft:
         if fused is not None:
             self.f_ring[positions[-ring:].remainder(ring)] = fused[-1, -ring:]
             return
-        context = (sources[-ring:] * self.mix[-1, :, None]).sum(1)
+        if mix_prefill:
+            context = mix_context_taps(features, self.mix, len(self.kv), ring)
+        else:
+            context = (sources[-ring:] * self.mix[-1, :, None]).sum(1)
         self.f_ring[positions[-ring:].remainder(ring)] = norm(
             context, self.w["markov_head.dflare_norm.weight"]
         )
