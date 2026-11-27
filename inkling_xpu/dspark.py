@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file
 
+from .draft_vocab import DraftHeadProjection, DraftVocabulary
 from .split_attention import merge_splits
 
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
@@ -39,6 +40,8 @@ class InklingDraft:
         # The shared projection uses the target's group-32 INT8 vocabulary weights.
         self.shared_head = os.environ.get("INKLING2_DRAFT_Q8_HEAD", "0") == "1"
         self.q8_head = None
+        self.head_projection = None
+        self.head_ids = ()
         self.shortlist = int(os.environ.get("INKLING2_DSPARK_SHORTLIST", "0"))
         if not 0 <= self.shortlist <= self.vocab:
             raise ValueError("Invalid DSpark candidate count")
@@ -174,6 +177,19 @@ class InklingDraft:
     def bind_target_head(self, head):
         if self.shared_head:
             self.q8_head = head
+
+    def set_head_vocabulary(self, ids):
+        if ids == self.head_ids:
+            return
+        head = self.q8_head
+        if ids and (head is None or head.alpha is not None or max(ids) >= head.N):
+            raise ValueError("The DSpark vocabulary requires the checkpoint's shared Q8 head")
+        if self.head_projection is not None and len(ids) == len(self.head_ids):
+            self.head_projection.refresh(head, ids)
+        else:
+            self.graph_state = None
+            self.head_projection = DraftHeadProjection(head, ids) if ids else None
+        self.head_ids = ids
 
     def rotation(self, positions):
         angle = positions.float()[:, None] * self.freq
@@ -343,7 +359,10 @@ class InklingDraft:
                 x = x + F.linear(F.silu(gate) * up, self.w[p + "mlp.down_proj.weight"])
         hidden = norm(x.view(batch_size, self.block, -1)[:, 1:steps + 1].reshape(-1, self.width),
                       self.w["norm.weight"])
-        if self.q8_head is None:
+        projection = self.head_projection if drafts is None else None
+        if projection is not None:
+            base = projection.head(hidden)
+        elif self.q8_head is None:
             base = F.linear(hidden, self.lm).float()
         else:
             base = self.q8_head(hidden)[:, :self.vocab]
@@ -359,6 +378,8 @@ class InklingDraft:
         base = base.view(batch_size, steps, -1)
         if self.shortlist:
             base, indices = base.topk(self.shortlist, dim=-1)
+            if projection is not None:
+                indices = projection.ids[indices]
             folded = F.embedding(indices, self.fold).float()
             biases = self.bias[indices]
         state = hidden.new_zeros((batch_size, self.rank))
@@ -472,6 +493,15 @@ class InklingDSparkSpeculator(BaseSpeculator):
         self.samplers = []
         self.joint_sampling = None
         self.joint_warm = set()
+        self.vocabulary = None
+        self.prompt_vocabulary = {}
+        limit = int(os.environ.get("INKLING2_DRAFT_VOCAB_LIMIT", "0"))
+        if limit:
+            shortlist = int(os.environ.get("INKLING2_DSPARK_SHORTLIST", "0"))
+            if not 1 <= shortlist <= limit or os.environ.get("INKLING2_DRAFT_Q8_HEAD") != "1":
+                raise ValueError("The DSpark vocabulary requires a shared Q8 head and a valid shortlist")
+            self.vocabulary = DraftVocabulary(os.environ["INKLING2_DRAFT_VOCAB_PROFILE"],
+                                              config.model_config.get_vocab_size(), limit)
         if config.speculative_config.draft_sample_method == "probabilistic":
             vocab = config.model_config.get_vocab_size()
             self.draft_logits = torch.full((slots, self.width, vocab), -float("inf"), device=device, dtype=torch.float32)
@@ -481,6 +511,10 @@ class InklingDSparkSpeculator(BaseSpeculator):
                 DraftSampling(self.width, self.draft_logits[i:i + 1], device, config.model_config.use_fp64_gumbel)
                 for i in range(slots)
             ]
+
+    def set_inkling_draft_prompt(self, worker_slot, tokens):
+        if self.vocabulary is not None:
+            self.prompt_vocabulary[worker_slot] = self.vocabulary.select(tokens)
 
     def _propose_batch(self, slots, worker_slots, starts, last_sampled, temperature, seeds):
         # Stable ring order keeps a graph usable after vLLM reorders its batch.
@@ -578,6 +612,9 @@ class InklingDSparkSpeculator(BaseSpeculator):
         proposals = []
         for i, (slot, worker_idx) in enumerate(zip(slots, worker_indices, strict=True)):
             draft = self.target.drafts[slot]
+            if self.vocabulary is not None:
+                ids = self.prompt_vocabulary.get(worker_idx, ()) if len(slots) == 1 else ()
+                draft.set_head_vocabulary(ids)
             if self.samplers:
                 sampler = self.samplers[worker_idx]
                 if draft.sampling is not sampler:

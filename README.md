@@ -76,6 +76,8 @@ Set `INKLING2_PAGED_VERIFY_OPTIMIZED=1` to use strided FP8 unpacking and wider g
 
 Set `INKLING2_DSPARK_ADAPTIVE=0` with `INKLING2_DRAFT_MAX=7` to try fixed-width DSpark. For requests without a forced output grammar, vLLM uses the draft IDs already on the GPU and the scheduler reserves a fixed number of positions. In a warm 8K coding replay on the B70 at 180 W, skipping the proposal-ID copy increased decode from 124.3 to 125.3 tok/s with identical 1,024-token outputs. In the corresponding 64K same-process comparison it raised decode from 93.31 to 93.80 tok/s, with identical output and draft-acceptance counts across both modes. The launcher defaults to adaptive DSpark.
 
+For code-oriented DSpark sessions, `scripts/build-dspark-vocabulary.py` can make a token-frequency profile from tracked files in local code repositories. Set `INKLING2_DRAFT_VOCAB_LIMIT=32768` and `INKLING2_DRAFT_VOCAB_PROFILE=/lab/path/to/profile.json` to restrict the draft projection. The selector includes special tokens and prompt vocabulary. Ordinary decode, target verification and jointly drafted requests use the complete head. At 180 W the reduced projection improved most coding replays, with a throughput regression on one 64K prompt when draft acceptance fell.
+
 ## Coding and vision results
 
 | Workload | Result |

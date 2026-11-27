@@ -1,0 +1,12 @@
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -1240,6 +1240,9 @@
+                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+             )
+             req_index = self.req_states.req_id_to_index[req_id]
++            set_draft_prompt = getattr(self.speculator, "set_inkling_draft_prompt", None)
++            if set_draft_prompt is not None:
++                set_draft_prompt(req_index, new_req_data.prefill_token_ids)
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
+ 

@@ -125,6 +125,12 @@ if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
         spec_mounts+=(--env INKLING2_DSPARK_ADAPTIVE=1)
     fi
     patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 <patches/vllm-v2-inkling-dspark.patch
+    if [[ ${INKLING2_DRAFT_VOCAB_LIMIT:-0} != 0 ]]; then
+        draft_vocab_profile=${INKLING2_DRAFT_VOCAB_PROFILE:?Set the DSpark vocabulary profile path inside /lab}
+        patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 <patches/vllm-inkling-draft-vocab.patch
+        spec_mounts+=(--env "INKLING2_DRAFT_VOCAB_LIMIT=$INKLING2_DRAFT_VOCAB_LIMIT"
+                      --env "INKLING2_DRAFT_VOCAB_PROFILE=$draft_vocab_profile")
+    fi
     for file in "${files[@]}"; do
         spec_mounts+=(--mount "type=bind,source=$work/v2/$file,target=$base/$file,readonly")
     done
