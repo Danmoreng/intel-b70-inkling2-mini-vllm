@@ -52,6 +52,22 @@ The source-build route above uses the rebuilt runtime's PyTorch headers.
 Run the numerical checks on the rebuilt images before comparing throughput.
 The published measurements use the two exact reference images listed above.
 
+### vLLM 0.34 XPU
+
+Prepare the pinned official vLLM 0.34.0 XPU wheel and its Python dependencies
+against the runtime image selected above.
+
+```bash
+bash scripts/prepare-vllm-034.sh
+INKLING2_VLLM_VERSION=0.34 INKLING2_MAX_SEQS=2 INKLING2_PREFILL_PROFILE=optimized \
+  INKLING2_VISION=1 INKLING2_VISION_FUSED_QKV=1 bash scripts/serve-coding-agent.sh dspark
+```
+
+The launcher keeps the image's PyTorch 2.15 XPU, Triton 3.9, Intel userspace
+and oneDNN operators. It copies the version-specific Inkling patches into a
+separate working directory and uses 16-token KV pages to match the 0.33 profile.
+Set `INKLING2_VLLM_VERSION=0.33` to select the vLLM installed in the base image.
+
 Select your render node when it differs from the reference PCI address
 (`0000:03:00.0`):
 

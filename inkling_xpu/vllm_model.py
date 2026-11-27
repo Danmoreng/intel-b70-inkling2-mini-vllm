@@ -28,6 +28,7 @@ from .split_attention import TUNE_VERIFY, batch_xmx, local_splits, local_xmx, pa
 
 
 class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
+    uses_scratch_kv_for_dummy_batch = True
     # The dense tensors go through vLLM's weight iterator. EXL3 expert shards
     # are loaded one expert at a time into their final packed device arenas.
     enable_vision = False
@@ -80,7 +81,10 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
         self.traced_shapes = set()
         self.compare_graph = os.environ.get("INKLING2_COMPARE_GRAPH", "0") == "1"
         spec = vllm_config.speculative_config
-        self.want_dspark = spec is not None and spec.model == "inkling_xpu.dspark.InklingDSparkSpeculator"
+        self.want_dspark = spec is not None and (
+            getattr(spec, "custom_method", None) == "inkling_dspark"
+            or spec.model == "inkling_xpu.dspark.InklingDSparkSpeculator"
+        )
         self.arbitrary_rows = self.local_xmx is not None and self.use_paged_xmx and cache.cache_dtype.startswith("fp8")
         self.page_tokens = cache.block_size or 16
         self.arbitrary_rows = self.arbitrary_rows and self.page_tokens % 16 == 0

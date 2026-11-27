@@ -13,6 +13,28 @@ runtime=${INKLING2_RUNTIME:-sha256:131dd9e11809de2f3136547618f130ee238f0b90cd571
 render_node=$(readlink -f -- "${INKLING2_RENDER_NODE:-/dev/dri/by-path/pci-0000:03:00.0-render}")
 vendor="$PWD/.work/trellis-serve"
 work="$PWD/.work/vllm-inkling"
+lock_dir=$work
+base=/opt/venv/lib/python3.12/site-packages/vllm
+version=${INKLING2_VLLM_VERSION:-0.33}
+overlay=
+python_dir=
+version_args=()
+spec_method=custom_class
+spec_model=',"model":"inkling_xpu.dspark.InklingDSparkSpeculator"'
+case "$version" in
+    0.33) ;;
+    0.34)
+        work="$work-034"
+        python_dir=/lab/.work/vllm034-runtime/installed
+        overlay="$PWD${python_dir#/lab}"
+        base="$python_dir/vllm"
+        version_args=(--block-size 16)
+        spec_method=inkling_dspark
+        spec_model=
+        ;;
+    *) echo "Unsupported INKLING2_VLLM_VERSION: $version" >&2; exit 2 ;;
+esac
+lab_work="/lab/${work#"$PWD"/}"
 name=inkling2-vllm-exl3
 
 deadline=$(TZ=Europe/Berlin date -d 'today 22:44' +%s)
@@ -28,14 +50,44 @@ done
 if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
     test -s models/exl3/mtp.safetensors || { echo "Missing models/exl3/mtp.safetensors" >&2; exit 1; }
 fi
-mkdir -p "$work"
-exec 8>"$work/serve.lock"
+if [[ -n $overlay ]]; then
+    if [[ ! -s "$overlay/.receipt" ]]; then
+        echo "Run bash scripts/prepare-vllm-034.sh before starting vLLM 0.34." >&2
+        exit 1
+    fi
+    read -r overlay_runtime < "$overlay/.receipt"
+    if [[ $(docker image inspect --format '{{.Id}}' "$runtime") != "$overlay_runtime" ]]; then
+        echo "The vLLM 0.34 overlay and server must use the same base image." >&2
+        exit 1
+    fi
+    runtime=$overlay_runtime
+fi
+mkdir -p "$lock_dir" "$work"
+exec 8>"$lock_dir/serve.lock"
 flock -n 8 || { echo "An Inkling server already owns this checkout." >&2; exit 1; }
 if systemctl --user is-active --quiet b70-qwen38-vllm.service || \
     [[ $(docker inspect --format '{{.State.Running}}' inkling2-sycl-baseline 2>/dev/null || true) == true ]]; then
     echo 'The B70 is occupied by another text model.' >&2
     exit 1
 fi
+
+copy_vllm_files() {
+    local dest=$1
+    shift
+    if [[ -n $overlay ]]; then
+        tar -C "$overlay/vllm" -cf - "$@" | tar -xf - -C "$dest"
+    else
+        docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "$@" | tar -xf - -C "$dest"
+    fi
+}
+
+apply_vllm_patch() {
+    local patch_file="patches/$2"
+    if [[ -f "patches/vllm-$version/$2" ]]; then
+        patch_file="patches/vllm-$version/$2"
+    fi
+    patch --silent --batch --forward --fuzz=0 -d "$1" -p1 < "$patch_file"
+}
 
 check_vendor_patch() {
     local source_file=$1
@@ -108,9 +160,11 @@ if [[ ${INKLING2_VISION:-0} == 1 ]]; then
     spec_args+=(--limit-mm-per-prompt '{"image":64}')
 fi
 if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
-    base=/opt/venv/lib/python3.12/site-packages/vllm
     mkdir -p "$work/v2"
-    files=(config/vllm.py v1/worker/gpu/spec_decode/__init__.py v1/worker/gpu/model_runner.py)
+    files=(v1/worker/gpu/model_runner.py)
+    if [[ $version == 0.33 ]]; then
+        files+=(config/vllm.py v1/worker/gpu/spec_decode/__init__.py)
+    fi
     adaptive=${INKLING2_DSPARK_ADAPTIVE:-0}
     if [[ $adaptive == 1 ]]; then
         if [[ ${INKLING2_RING_PREFIX:-0} != 1 || ${INKLING2_DSPARK_SAMPLING:-greedy} != probabilistic ]]; then
@@ -119,15 +173,15 @@ if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
         fi
         files+=(v1/worker/gpu/spec_decode/utils.py)
     fi
-    docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "${files[@]}" | tar -xf - -C "$work/v2"
+    copy_vllm_files "$work/v2" "${files[@]}"
     if [[ $adaptive == 1 ]]; then
-        patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 <patches/vllm-inkling-adaptive-draft.patch
+        apply_vllm_patch "$work/v2" vllm-inkling-adaptive-draft.patch
         spec_mounts+=(--env INKLING2_DSPARK_ADAPTIVE=1)
     fi
-    patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 <patches/vllm-v2-inkling-dspark.patch
+    apply_vllm_patch "$work/v2" vllm-v2-inkling-dspark.patch
     if [[ ${INKLING2_DRAFT_VOCAB_LIMIT:-0} != 0 ]]; then
         draft_vocab_profile=${INKLING2_DRAFT_VOCAB_PROFILE:?Set the DSpark vocabulary profile path inside /lab}
-        patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 <patches/vllm-inkling-draft-vocab.patch
+        apply_vllm_patch "$work/v2" vllm-inkling-draft-vocab.patch
         spec_mounts+=(--env "INKLING2_DRAFT_VOCAB_LIMIT=$INKLING2_DRAFT_VOCAB_LIMIT"
                       --env "INKLING2_DRAFT_VOCAB_PROFILE=$draft_vocab_profile")
     fi
@@ -140,15 +194,14 @@ if [[ ${INKLING2_VLLM_DSPARK:-0} == 1 ]]; then
     case "$draft_sampling" in greedy|probabilistic) ;; *) exit 2;; esac
     verification=${INKLING2_DSPARK_VERIFICATION:-standard}
     case "$verification" in standard|block) ;; *) exit 2;; esac
-    spec_args+=(--speculative-config "{\"method\":\"custom_class\",\"model\":\"inkling_xpu.dspark.InklingDSparkSpeculator\",\"num_speculative_tokens\":$width,\"draft_sample_method\":\"$draft_sampling\",\"rejection_sample_method\":\"$verification\"}")
+    spec_args+=(--speculative-config "{\"method\":\"$spec_method\"$spec_model,\"num_speculative_tokens\":$width,\"draft_sample_method\":\"$draft_sampling\",\"rejection_sample_method\":\"$verification\"}")
 fi
 
 if [[ ${INKLING2_AGENT_TOOLS:-0} == 1 ]]; then
-    base=/opt/venv/lib/python3.12/site-packages/vllm
     file=renderers/inkling.py
     mkdir -p "$work/text-renderer"
-    docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "$file" | tar -xf - -C "$work/text-renderer"
-    patch --silent --batch --forward --fuzz=0 -d "$work/text-renderer" -p1 < patches/vllm-inkling-text-renderer.patch
+    copy_vllm_files "$work/text-renderer" "$file"
+    apply_vllm_patch "$work/text-renderer" vllm-inkling-text-renderer.patch
     spec_mounts+=(--mount "type=bind,source=$work/text-renderer/$file,target=$base/$file,readonly")
     spec_args+=(--tokenizer-mode inkling --enable-auto-tool-choice --tool-call-parser inkling --reasoning-parser inkling
                 --enable-prompt-tokens-details --enable-per-request-metrics)
@@ -156,8 +209,8 @@ if [[ ${INKLING2_AGENT_TOOLS:-0} == 1 ]]; then
         budget_library=/lab/.work/build/inkling2-reasoning-budget.so
         test -s "${budget_library#/lab/}" || { echo 'Build the coding kernels with scripts/build-loop-control.sh.' >&2; exit 1; }
         budget_files=(v1/worker/gpu/sample/{sampler,thinking_budget}.py v1/worker/gpu/spec_decode/rejection_sampler.py)
-        docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "${budget_files[@]}" | tar -xf - -C "$work/text-renderer"
-        patch --silent --batch --forward --fuzz=0 -d "$work/text-renderer" -p1 < patches/vllm-inkling-cumulative-thinking.patch
+        copy_vllm_files "$work/text-renderer" "${budget_files[@]}"
+        apply_vllm_patch "$work/text-renderer" vllm-inkling-cumulative-thinking.patch
         for file in "${budget_files[@]}"; do
             spec_mounts+=(--mount "type=bind,source=$work/text-renderer/$file,target=$base/$file,readonly")
         done
@@ -168,16 +221,15 @@ fi
 
 prefix_args=(--no-enable-prefix-caching)
 if [[ ${INKLING2_RING_PREFIX:-0} == 1 ]]; then
-    base=/opt/venv/lib/python3.12/site-packages/vllm
     file=v1/core/kv_cache_manager.py
     mkdir -p "$work/ring-prefix"
-    docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "$file" | tar -xf - -C "$work/ring-prefix"
-    patch --silent --batch --forward --fuzz=0 -d "$work/ring-prefix" -p1 < patches/vllm-single-slot-ring-prefix.patch
+    copy_vllm_files "$work/ring-prefix" "$file"
+    apply_vllm_patch "$work/ring-prefix" vllm-single-slot-ring-prefix.patch
     spec_mounts+=(--mount "type=bind,source=$work/ring-prefix/$file,target=$base/$file,readonly")
     if (( slots > 1 )); then
         scheduler_files=(v1/core/sched/scheduler.py v1/core/sched/output.py)
-        docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "${scheduler_files[@]}" | tar -xf - -C "$work/ring-prefix"
-        patch --silent --batch --forward --fuzz=0 -d "$work/ring-prefix" -p1 < patches/vllm-inkling-batch-prefix.patch
+        copy_vllm_files "$work/ring-prefix" "${scheduler_files[@]}"
+        apply_vllm_patch "$work/ring-prefix" vllm-inkling-batch-prefix.patch
         for file in "${scheduler_files[@]}"; do
             spec_mounts+=(--mount "type=bind,source=$work/ring-prefix/$file,target=$base/$file,readonly")
         done
@@ -185,16 +237,20 @@ if [[ ${INKLING2_RING_PREFIX:-0} == 1 ]]; then
     prefix_args=(--enable-prefix-caching --no-async-scheduling)
 fi
 
-if (( slots > 1 )); then
-    base=/opt/venv/lib/python3.12/site-packages/vllm
+if (( slots > 1 )) || [[ $version == 0.34 ]]; then
     runner=v1/worker/gpu/model_runner.py
     mkdir -p "$work/v2"
     if [[ ${INKLING2_VLLM_DSPARK:-0} != 1 ]]; then
-        docker run --rm --network none --entrypoint tar "$runtime" -C "$base" -cf - "$runner" | tar -xf - -C "$work/v2"
+        copy_vllm_files "$work/v2" "$runner"
         spec_mounts+=(--mount "type=bind,source=$work/v2/$runner,target=$base/$runner,readonly")
     fi
-    patch --silent --batch --forward --fuzz=0 -d "$work/v2" -p1 < patches/vllm-inkling-batch-runner.patch
-    if [[ ${INKLING2_RING_PREFIX:-0} != 1 ]]; then prefix_args+=(--no-async-scheduling); fi
+    if [[ $version == 0.34 ]]; then
+        apply_vllm_patch "$work/v2" vllm-inkling-eager-warmup.patch
+    fi
+    if (( slots > 1 )); then
+        apply_vllm_patch "$work/v2" vllm-inkling-batch-runner.patch
+        if [[ ${INKLING2_RING_PREFIX:-0} != 1 ]]; then prefix_args+=(--no-async-scheduling); fi
+    fi
 fi
 
 cid_dir=$(mktemp -d)
@@ -212,7 +268,7 @@ timeout --kill-after=12s "${seconds}s" docker run --rm --init --name "$name" \
     --workdir /tmp --shm-size 1g --ulimit core=0 \
     --mount "type=bind,source=$PWD,target=/lab,readonly" \
     "${spec_mounts[@]}" "${cache_mounts[@]}" \
-    --env PYTHONPATH=/lab:/lab/.work/python:/lab/.work/vllm-inkling/plugin \
+    --env "PYTHONPATH=${python_dir:+$python_dir:}/lab:/lab/.work/python:$lab_work/plugin" \
     --env "INKLING2_MAX_SEQS=$slots" --env INKLING2_TRACE_BATCH --env "INKLING2_VISION=${INKLING2_VISION:-0}" \
     --env PYTHONDONTWRITEBYTECODE=1 --env VLLM_PLUGINS=inkling2_b70 --env VLLM_NO_USAGE_STATS=1 \
     --env "INKLING2_EXL3_SHARED_INPUT=${INKLING2_EXL3_SHARED_INPUT:-1}" \
@@ -270,8 +326,8 @@ timeout --kill-after=12s "${seconds}s" docker run --rm --init --name "$name" \
     --env HF_HUB_OFFLINE=1 --env OMP_NUM_THREADS=4 --env SYCL_CACHE_PERSISTENT=0 \
     --env ONEAPI_DEVICE_SELECTOR=level_zero:gpu --env "SYCL_UR_USE_LEVEL_ZERO_V2=${INKLING2_UR_LEVEL_ZERO_V2:-${INKLING2_DECODE_GRAPH:-0}}" \
     --entrypoint /opt/venv/bin/vllm "$runtime" serve /lab/models/exl3 \
-    --hf-config-path /lab/.work/vllm-inkling/config --tokenizer /lab/models/exl3 \
+    --hf-config-path "$lab_work/config" --tokenizer /lab/models/exl3 \
     --served-model-name inkling2-mini-exl3-b70 --generation-config vllm --load-format safetensors \
     --host 127.0.0.1 --port "$port" --max-model-len "$context" --max-num-seqs "$slots" \
     --max-num-batched-tokens "$batch" --gpu-memory-utilization 0.90 \
-    --dtype bfloat16 --kv-cache-dtype "$kv_type" "${prefix_args[@]}" --enforce-eager "${spec_args[@]}" "$@"
+    --dtype bfloat16 --kv-cache-dtype "$kv_type" "${version_args[@]}" "${prefix_args[@]}" --enforce-eager "${spec_args[@]}" "$@"

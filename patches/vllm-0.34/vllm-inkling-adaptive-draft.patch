@@ -1,0 +1,29 @@
+--- a/v1/worker/gpu/spec_decode/utils.py
++++ b/v1/worker/gpu/spec_decode/utils.py
+@@ -83,16 +83,7 @@
+     def set_draft_tokens(
+         self, input_batch: InputBatch, draft_tokens: torch.Tensor
+     ) -> None:
+-        if not input_batch.has_structured_output_reqs:
+-            # No draft token validation needs to be performed by
+-            # the scheduler for this batch. Record draft token widths only.
+-            num_draft_tokens = draft_tokens.shape[1]
+-            for req_id in input_batch.req_ids:
+-                self._draft_tokens_by_req[req_id] = num_draft_tokens
+-            return
+-
+-        # For spec decoding + structured outputs, we must transfer the
+-        # draft tokens back to the scheduler for grammar validation.
++        # Synchronous Inkling scheduling needs the valid proposal prefix.
+         current_stream = torch.cuda.current_stream(self.device)
+         self.copy_stream.wait_stream(current_stream)
+         with torch.cuda.stream(self.copy_stream):
+@@ -132,7 +123,7 @@
+                 draft_tokens = [-1] * draft_tokens
+             else:
+                 # Convert numpy view to list
+-                draft_tokens = draft_tokens.tolist()
++                draft_tokens = [token for token in draft_tokens.tolist() if token >= 0]
+             draft_token_ids.append(draft_tokens)
+ 
+         return DraftTokenIds(out_req_ids, draft_token_ids)

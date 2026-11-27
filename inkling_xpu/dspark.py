@@ -504,11 +504,20 @@ class InklingDSparkSpeculator(BaseSpeculator):
                                               config.model_config.get_vocab_size(), limit)
         if config.speculative_config.draft_sample_method == "probabilistic":
             vocab = config.model_config.get_vocab_size()
-            self.draft_logits = torch.full((slots, self.width, vocab), -float("inf"), device=device, dtype=torch.float32)
-            self.joint_sampling = DraftSampling(self.width, self.draft_logits, device,
+            if getattr(config.speculative_config, "custom_method", None) == "inkling_dspark":
+                from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+
+                self.draft_logits = DraftLogitsCache(
+                    slots, self.width, vocab, dtype=torch.float32, fill=-float("inf"), device=device,
+                )
+                logits = self.draft_logits.values
+            else:
+                logits = torch.full((slots, self.width, vocab), -float("inf"), device=device, dtype=torch.float32)
+                self.draft_logits = logits
+            self.joint_sampling = DraftSampling(self.width, logits, device,
                                                 config.model_config.use_fp64_gumbel)
             self.samplers = [
-                DraftSampling(self.width, self.draft_logits[i:i + 1], device, config.model_config.use_fp64_gumbel)
+                DraftSampling(self.width, logits[i:i + 1], device, config.model_config.use_fp64_gumbel)
                 for i in range(slots)
             ]
 
