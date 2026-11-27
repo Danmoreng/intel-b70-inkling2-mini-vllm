@@ -1,0 +1,47 @@
+--- a/exl3_moe_single.sycl
++++ b/exl3_moe_single.sycl
+@@ -424,7 +424,7 @@
+ // Trellis decode: SIMD32 across one PLANAR4 group of 4 tiles (the GEMV state function), scattered straight into
+ // four VNNI B operands (K=3: P=1, MS=4 geometry of DpasKernel::build). A operands: MB x 16 fp16 per tile-row.
+ 
+-template <int K, int NT, int u>
++template <int K, int NT, int u, bool MCG_REGIONS>
+ ESIMD_INLINE void build4(simd<uint32_t, NT * Geo<K>::WORDS>& words, simd<uint32_t, NT * Geo<K>::WORDS>& prev,
+                          simd<fp16, 256 * NT>& B) {
+     if constexpr (K == 4) {
+@@ -434,7 +434,7 @@
+             simd<uint32_t, Geo<K>::WORDS> dw = words.template select<Geo<K>::WORDS, 1>(j * Geo<K>::WORDS);
+             simd<uint32_t, Geo<K>::WORDS> pw = prev.template select<Geo<K>::WORDS, 1>(j * Geo<K>::WORDS);
+             auto bv = B.template select<256, 1>(256 * j);
+-            DpasKernel<4, moe_codebook, 32, 1>::build_k4(dw, pw, bv);
++            DpasKernel<4, moe_codebook, 32, 1>::template build_k4<MCG_REGIONS>(dw, pw, bv);
+         }
+     } else if constexpr (u < Geo<K>::V) {
+         static_assert(Geo<K>::V == 32 && NT * Geo<K>::G == 32, "build4: K with 32 values per period, 4-tile groups");
+@@ -447,7 +447,7 @@
+             auto Bm = B.template select<256, 1>(256 * j).template bit_cast_view<fp16, 8, 32>();
+             Bm.template select<1, 1, 8, 2>(R, C0) = v.template select<8, 1>(8 * j);
+         }
+-        build4<K, NT, u + 1>(words, prev, B);
++        build4<K, NT, u + 1, MCG_REGIONS>(words, prev, B);
+     }
+ }
+ 
+@@ -535,7 +535,7 @@
+ #ifdef EXL3_MOE_PROBE_DPAS_NODECODE
+                 B.template select<NT * W * 2, 1>(0) = words.template bit_cast_view<fp16>();
+ #else
+-                build4<K, NT, 0>(words, prev, B);
++                build4<K, NT, 0, (MB >= 48)>(words, prev, B);
+ #endif
+ #pragma unroll
+                 for (int rb = 0; rb < MB / 8; ++rb) {
+@@ -643,7 +643,7 @@
+             simd<fp16, MB * 16> Ab = block_load<fp16, MB * 16>(ablk + (((size_t)b * tk + r) * MB) * 16);
+ #endif
+             simd<fp16, 256 * NT> B;
+-            build4<K, NT, 0>(words, prev, B);
++            build4<K, NT, 0, (MB >= 48)>(words, prev, B);
+ #pragma unroll
+             for (int rb = 0; rb < MB / 8; ++rb) {
+                 simd<fp16, 128> A = Ab.template select<128, 1>(rb * 128);

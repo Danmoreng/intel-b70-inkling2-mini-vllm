@@ -58,11 +58,15 @@ trap cleanup EXIT
 if [[ "$mode" == exl3 ]]; then
     mkdir -p .work/python
     ln -sfn ../trellis-serve/xpu/exl3xpu .work/python/inkling_trellis
-    tile_rows=${INKLING2_EXL3_TILE_ROWS:-16}
-    case "$tile_rows" in 16|32|48|32-48|32-64) ;; *) echo 'Use 16, 32, 48, 32-48 or 32-64 tile rows.' >&2; exit 2;; esac
+    tile_profile=${INKLING2_EXL3_TILE_ROWS:-16}
+    case "$tile_profile" in
+        16|32|48|32-48|32-64|32-64-mcg) ;;
+        *) echo 'Use 16, 32, 48, 32-48, 32-64 or 32-64-mcg tile rows.' >&2; exit 2 ;;
+    esac
+    tile_rows=${tile_profile%-mcg}
     lib_name=inkling2-exl3-moe.so
-    if [[ "$tile_rows" != 16 ]]; then
-        lib_name="inkling2-exl3-moe-mb$tile_rows.so"
+    if [[ "$tile_profile" != 16 ]]; then
+        lib_name="inkling2-exl3-moe-mb$tile_profile.so"
     fi
     build_lib="/build/$lib_name"
     library=${INKLING2_EXL3_TEST_LIB:-"/lab/.work/build/$lib_name"}
@@ -72,6 +76,7 @@ if [[ "$mode" == exl3 ]]; then
         rm -f -- "$output/$lib_name.new"
         patch --silent --batch --fuzz=0 --output="$output/exl3_moe_single.sycl" "$vendor/$source_file" \
             "$PWD/patches/trellis-inkling-exl3-single-row.patch"
+        header_mount=()
         if [[ "$tile_rows" == 32-48 || "$tile_rows" == 32-64 ]]; then
             patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" < "$PWD/patches/trellis-inkling-exl3-large-prefill.patch"
             if [[ "$tile_rows" == 32-64 ]]; then
@@ -80,11 +85,20 @@ if [[ "$mode" == exl3 ]]; then
             fi
             tile_rows=32
         fi
+        if [[ "$tile_profile" == 32-64-mcg ]]; then
+            patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" \
+                < "$PWD/patches/trellis-inkling-exl3-prefill-mcg-regions.patch"
+            header=xpu/csrc/exl3_esimd.h
+            patched_header="$output/exl3_esimd_mcg.h"
+            patch --silent --batch --fuzz=0 --output="$patched_header" "$vendor/$header" \
+                "$PWD/patches/trellis-inkling-mcg-half-regions.patch"
+            header_mount=(--mount "type=bind,source=$patched_header,target=/opt/trellis-serve/$header,readonly")
+        fi
         timeout --kill-after=10s 8m docker run --rm --name "$build_name" --network none \
             --cpus 4 --memory 6g --user "$owner" \
             --mount "type=bind,source=$vendor,target=/opt/trellis-serve,readonly" \
             --mount "type=bind,source=$output/exl3_moe_single.sycl,target=/opt/trellis-serve/$source_file,readonly" \
-            --mount "type=bind,source=$output,target=/build" \
+            "${header_mount[@]}" --mount "type=bind,source=$output,target=/build" \
             --env "EXL3_MOE_OUT=$build_lib.new" --env "EXL3_MOE_FLAGS=-DEXL3_INKLING2 -DEXL3_MOE_PREFILL_MB=$tile_rows" \
             --entrypoint /bin/bash "$builder" /opt/trellis-serve/xpu/scripts/build_moe.sh \
             >"$output/exl3-compile.log" 2>&1

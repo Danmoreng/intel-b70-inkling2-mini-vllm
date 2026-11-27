@@ -1,0 +1,51 @@
+--- a/exl3_esimd.h
++++ b/exl3_esimd.h
+@@ -79,6 +79,15 @@
+     }
+ }
+ 
++
++// For MCG, read the transformed word as alternating half-precision lanes.
++template <int N>
++ESIMD_INLINE simd<fp16, N> decode_mcg_regions(simd<uint32_t, N> state) {
++    simd<uint32_t, N> words = (state * 0xCBAC1FEDu & 0x8FFF8FFFu) ^ 0x3B603B60u;
++    auto halves = words.template bit_cast_view<fp16>();
++    return halves.template select<N, 2>(0).read() + halves.template select<N, 2>(1).read();
++}
++
+ // mul1 codebook without its affine: h = fp16(1024 + bytesum), exact. The affine w = h*c1 + c2 is applied to the
+ // dot product instead (sum_k a_k w_k = c1 * sum_k a_k h_k + c2 * sum_k a_k), saving one fp16 mad per value.
+ constexpr float kMul1C1 = 0.00676727294921875f, kMul1C2 = -10.3828125f;
+@@ -683,7 +692,13 @@
+ #ifndef EXL3_HALVES_MAXMB
+ #define EXL3_HALVES_MAXMB 32
+ #endif
+-    template <class BT>
++    template <bool MCG_REGIONS = false, int N>
++    static ESIMD_INLINE simd<fp16, N> dec_k4(simd<uint32_t, N> state) {
++        if constexpr (MCG_REGIONS && CB == 1) return decode_mcg_regions<N>(state);
++        else return dec<N>(state);
++    }
++
++    template <bool MCG_REGIONS = false, class BT>
+     static ESIMD_INLINE void build_k4(simd<uint32_t, W>& dw, simd<uint32_t, W>& prev, BT&& Bv) {
+ #ifdef EXL3_K4_HALVES   // REJECTED: wrong DPAS B layout at MB<=32 (caught by extended Gate A1)
+       if constexpr (MB <= EXL3_HALVES_MAXMB) {
+@@ -704,7 +719,7 @@
+                 for (int m = 0; m < 4; ++m) {
+                     simd<uint32_t, 16> st = ((prev2.template replicate_vs_w_hs<8, 4, 2, 0>(m) << sl)
+                                              | (dw.template replicate_vs_w_hs<8, 4, 2, 0>(m) >> sr)) & 0xFFFFu;
+-                    Bv.template select<16, 1>(32 * m + 128 * q1 + 16 * h) = dec<16>(st);
++                    Bv.template select<16, 1>(32 * m + 128 * q1 + 16 * h) = dec_k4<MCG_REGIONS>(st);
+                 }
+             }
+         }
+@@ -727,7 +742,7 @@
+                 pw.template select<16, 1>(0) = prev2.template replicate_vs_w_hs<8, 4, 2, 0>(m);
+                 pw.template select<16, 1>(16) = pw.template select<16, 1>(0);
+                 simd<uint32_t, 32> st = ((pw << sl) | (cw >> sr)) & 0xFFFFu;
+-                Bv.template select<32, 1>(32 * m + 128 * q1) = dec<32>(st);
++                Bv.template select<32, 1>(32 * m + 128 * q1) = dec_k4<MCG_REGIONS>(st);
+             }
+         }
+       }
