@@ -51,6 +51,13 @@ def case(length, rows, page_size, layout, runs):
         )
 
     x = fast()
+    ops = torch.ops.inkling2_xpu
+    if hasattr(ops, "paged_xmx_optimized"):
+        optimized_partial, optimized_lse = torch.empty_like(partial), torch.empty_like(lse)
+        ops.paged_xmx_optimized(q.half(), k, v, pages, lens, positions, rel @ proj, sink,
+                               optimized_partial, optimized_lse)
+        torch.testing.assert_close(optimized_partial, partial, rtol=0, atol=0)
+        torch.testing.assert_close(optimized_lse, lse, rtol=0, atol=0)
     if rows in (1, 2, 4, 8):
         y = scalar()
     else:
@@ -115,6 +122,18 @@ def check_gated_merge():
         torch.testing.assert_close(replayed, reference(), rtol=0, atol=0)
         torch.testing.assert_close(replayed[0, :128], torch.zeros_like(replayed[0, :128]))
         print(f"gated merge: {parts} splits, eager and graph FP32 parity", flush=True)
+    ops = torch.ops.inkling2_xpu
+    if hasattr(ops, "merge_attention_gated_optimized"):
+        for rows in (1, 2, 4, 8):
+            for parts in (1, 32, 128, 192, 256, 512):
+                shape = (parts, rows, 24)
+                partial = torch.randn(*shape, 128, device="xpu")
+                lse = torch.randn(shape, device="xpu")
+                lse[:, 0, 0] = -torch.inf
+                gate = torch.rand(rows, 24 * 128, device="xpu")
+                torch.testing.assert_close(ops.merge_attention_gated_optimized(partial, lse, gate),
+                                           ops.merge_attention_gated(partial, lse, gate), rtol=0, atol=0)
+        print("optimized gated merge: exact parity across query widths and split counts", flush=True)
 
 
 if __name__ == "__main__":

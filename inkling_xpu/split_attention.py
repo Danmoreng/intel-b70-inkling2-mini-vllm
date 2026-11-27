@@ -9,6 +9,7 @@ import triton.language as tl
 
 NATIVE_MERGE = os.environ.get("INKLING2_NATIVE_MERGE", "0") == "1"
 FUSE_PAGED_GATE = NATIVE_MERGE and os.environ.get("INKLING2_FUSE_PAGED_GATE", "0") == "1"
+OPTIMIZE_PAGED_VERIFY = os.environ.get("INKLING2_PAGED_VERIFY_OPTIMIZED", "0") == "1"
 LONG_VERIFY_SPLITS = os.environ.get("INKLING2_DSPARK_LONG_SPLITS", "0") == "1"
 TUNE_VERIFY = (
     os.environ.get("INKLING2_DSPARK_VERIFY_TUNING", "0") == "1"
@@ -76,7 +77,12 @@ def paged_xmx(q, key_cache, value_cache, pages, length, pos, rel, proj, sink, pa
     rows, heads, width = q.shape
     partial = q.new_empty((parts, rows, heads, width), dtype=torch.float32)
     lse = q.new_empty((parts, rows, heads), dtype=torch.float32)
-    torch.ops.inkling2_xpu.paged_xmx(
+    ops = torch.ops.inkling2_xpu
+    optimize = OPTIMIZE_PAGED_VERIFY and not packed
+    attention = ops.paged_xmx
+    if optimize and hasattr(ops, "paged_xmx_optimized"):
+        attention = ops.paged_xmx_optimized
+    attention(
         q.half().contiguous(),
         key_cache,
         value_cache,
@@ -92,7 +98,9 @@ def paged_xmx(q, key_cache, value_cache, pages, length, pos, rel, proj, sink, pa
     if gate is None:
         return merge_splits(partial, lse)
     if FUSE_PAGED_GATE and gate.dtype == torch.float32 and gate.is_contiguous():
-        return torch.ops.inkling2_xpu.merge_attention_gated(partial, lse, gate)
+        if optimize and hasattr(ops, "merge_attention_gated_optimized"):
+            return ops.merge_attention_gated_optimized(partial, lse, gate)
+        return ops.merge_attention_gated(partial, lse, gate)
     return merge_splits(partial, lse).reshape_as(gate) * gate
 
 

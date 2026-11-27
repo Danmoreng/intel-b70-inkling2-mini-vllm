@@ -72,7 +72,9 @@ The same launcher accepts `ordinary` for decoding without a drafter. A separate 
 
 The optimized DSpark profile supports `INKLING2_DSPARK_SPLIT_CANDIDATES=1` for the candidate split counts in single-request FP8 verification. Set `INKLING2_FUSE_PAGED_GATE=1` to apply the FP32 attention gate inside the native parallel merge on the single-request paged XMX path. Build the loop-control library before enabling the fusion. The two switches are independent and accept `0` to restore the previous paths.
 
-Set `INKLING2_DSPARK_ADAPTIVE=0` with `INKLING2_DRAFT_MAX=7` to try fixed-width DSpark. For requests without a forced output grammar, vLLM uses the draft IDs already on the GPU and the scheduler reserves a fixed number of positions. In a warm 8K coding replay on the B70 at 180 W, skipping the proposal-ID copy increased decode from 124.3 to 125.3 tok/s with identical 1,024-token outputs. The 64K trials produced different continuations across server starts, so a same-process comparison is still needed to isolate the copy effect. The launcher defaults to adaptive DSpark.
+Set `INKLING2_PAGED_VERIFY_OPTIMIZED=1` to use strided FP8 unpacking and wider gated merge tiles on the single-request paged XMX path. Build the `paged-batch` and loop-control libraries before enabling it. At 64K and 180 W, the new path improved warm decode by 0.7–0.8% across three archived coding prompts. Both paths generated the same 1,024 tokens and accepted the same drafts on every comparison.
+
+Set `INKLING2_DSPARK_ADAPTIVE=0` with `INKLING2_DRAFT_MAX=7` to try fixed-width DSpark. For requests without a forced output grammar, vLLM uses the draft IDs already on the GPU and the scheduler reserves a fixed number of positions. In a warm 8K coding replay on the B70 at 180 W, skipping the proposal-ID copy increased decode from 124.3 to 125.3 tok/s with identical 1,024-token outputs. In the corresponding 64K same-process comparison it raised decode from 93.31 to 93.80 tok/s, with identical output and draft-acceptance counts across both modes. The launcher defaults to adaptive DSpark.
 
 ## Coding and vision results
 

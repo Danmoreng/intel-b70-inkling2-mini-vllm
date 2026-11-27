@@ -350,9 +350,10 @@ at::Tensor depth_mix(const at::Tensor &bank, const at::Tensor &indices, const at
     });
     return output;
 }
-template <bool Gated = false>
+template <bool Gated = false, int Packs = 1>
 at::Tensor merge_attention_impl(const at::Tensor &partial, const at::Tensor &lse, const at::Tensor *gate) {
     constexpr int D = 128, channels = 16, groups = 8, WG = channels * groups;
+    constexpr int Block = channels * Packs;
     TORCH_CHECK(partial.is_xpu() && partial.is_contiguous() && partial.scalar_type() == at::kFloat &&
                 partial.dim() == 4 && partial.size(3) == D && lse.device() == partial.device() &&
                 lse.is_contiguous() && lse.scalar_type() == at::kFloat &&
@@ -374,39 +375,47 @@ at::Tensor merge_attention_impl(const at::Tensor &partial, const at::Tensor &lse
     float *dest = out.data_ptr<float>();
     auto &queue = c10::xpu::getCurrentXPUStream(partial.device().index()).queue();
     queue.submit([&](sycl::handler &h) {
-        sycl::local_accessor<float, 1> dots(sycl::range<1>(WG), h);
+        sycl::local_accessor<float, 1> dots(sycl::range<1>(WG * Packs), h);
         sycl::local_accessor<float, 1> masses(sycl::range<1>(groups), h);
-        h.parallel_for(sycl::nd_range<1>(rows * (D / channels) * WG, WG),
+        h.parallel_for(sycl::nd_range<1>(rows * (D / Block) * WG, WG),
                        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                           int wg = it.get_group(0), row = wg / (D / channels),
-                               channel = wg % (D / channels) * channels;
+                           int wg = it.get_group(0), row = wg / (D / Block),
+                               channel = wg % (D / Block) * Block;
                            int local = it.get_local_id(0), group = local / channels, lane = local % channels;
                            float max_lse = -INFINITY;
                            for (int i = local; i < parts; i += WG)
                                max_lse = sycl::fmax(max_lse, weights[i * rows + row]);
                            max_lse = sycl::reduce_over_group(it.get_group(), max_lse, sycl::maximum<float>());
-                           float dot = 0.f, den = 0.f;
+                           float dot[Packs] = {}, den = 0.f;
                            for (int i = group; i < parts; i += groups) {
                                int ix = i * rows + row;
                                float p = sycl::exp(weights[ix] - max_lse);
-                               dot += src[ix * D + channel + lane] * p;
+#pragma unroll
+                               for (int j = 0; j < Packs; ++j)
+                                   dot[j] += src[ix * D + channel + j * channels + lane] * p;
                                den += p;
                            }
-                           dots[local] = dot;
+#pragma unroll
+                           for (int j = 0; j < Packs; ++j)
+                               dots[j * WG + local] = dot[j];
                            if (lane == 0)
                                masses[group] = den;
                            sycl::group_barrier(it.get_group());
                            if (group == 0) {
-                               float sum = 0.f, mass = 0.f;
-                               for (int i = 0; i < groups; ++i) {
-                                   sum += dots[i * channels + lane];
+                               float mass = 0.f;
+                               for (int i = 0; i < groups; ++i)
                                    mass += masses[i];
+#pragma unroll
+                               for (int j = 0; j < Packs; ++j) {
+                                   float sum = 0.f;
+                                   for (int i = 0; i < groups; ++i)
+                                       sum += dots[j * WG + i * channels + lane];
+                                   int index = row * D + channel + j * channels + lane;
+                                   float value = mass > 0 ? sum / mass : 0.f;
+                                   if constexpr (Gated)
+                                       value *= gates[index];
+                                   dest[index] = value;
                                }
-                               int index = row * D + channel + lane;
-                               float value = mass > 0 ? sum / mass : 0.f;
-                               if constexpr (Gated)
-                                   value *= gates[index];
-                               dest[index] = value;
                            }
                        });
     });
@@ -417,6 +426,16 @@ at::Tensor merge_attention(const at::Tensor &partial, const at::Tensor &lse) {
 }
 at::Tensor merge_attention_gated(const at::Tensor &partial, const at::Tensor &lse, const at::Tensor &gate) {
     return merge_attention_impl<true>(partial, lse, &gate);
+}
+at::Tensor merge_attention_gated_optimized(const at::Tensor &partial, const at::Tensor &lse,
+                                            const at::Tensor &gate) {
+    TORCH_CHECK(partial.dim() == 4);
+    const int64_t queries = partial.size(1);
+    if (queries == 1)
+        return merge_attention_impl<true>(partial, lse, &gate);
+    if (queries == 2)
+        return merge_attention_impl<true, 2>(partial, lse, &gate);
+    return merge_attention_impl<true, 4>(partial, lse, &gate);
 }
 at::Tensor draft_mix_norm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c,
                     const at::Tensor& final, const at::Tensor& mix, const at::Tensor& norms) {
@@ -466,6 +485,8 @@ TORCH_LIBRARY_FRAGMENT(inkling2_xpu, m) {
         depth_mix);
     m.def("merge_attention(Tensor partial, Tensor lse) -> Tensor", merge_attention);
     m.def("merge_attention_gated(Tensor partial, Tensor lse, Tensor gate) -> Tensor", merge_attention_gated);
+    m.def("merge_attention_gated_optimized(Tensor partial, Tensor lse, Tensor gate) -> Tensor",
+          merge_attention_gated_optimized);
     m.def("bank_mix(Tensor states, Tensor queries) -> Tensor", bank_mix);
     m.def("control_many(Tensor current, Tensor messages, Tensor norm, Tensor down, Tensor down_scale, Tensor "
           "up, Tensor up_scale, int first, int count) -> Tensor",
