@@ -98,11 +98,17 @@ if [[ "$mode" == exl3 ]]; then
             if [[ "$tile_profile" == 32-64-mcg-m4 ]]; then
                 patch --silent --batch --fuzz=0 "$staged_moe" \
                     < "$PWD/patches/trellis-inkling-exl3-tiny-decode.patch"
+                patch --silent --batch --fuzz=0 "$staged_moe" \
+                    < "$PWD/patches/trellis-inkling-exl3-single-mcg-regions.patch"
             fi
             header=xpu/csrc/exl3_esimd.h
-            patched_header="$output/exl3_esimd_mcg.h"
+            patched_header="$output/exl3_esimd_${tile_profile#32-64-}.h"
             patch --silent --batch --fuzz=0 --output="$patched_header" "$vendor/$header" \
                 "$PWD/patches/trellis-inkling-mcg-half-regions.patch"
+            if [[ "$tile_profile" == 32-64-mcg-m4 ]]; then
+                patch --silent --batch --fuzz=0 "$patched_header" \
+                    < "$PWD/patches/trellis-inkling-mcg-gemv-regions.patch"
+            fi
             header_mount=(--mount "type=bind,source=$patched_header,target=/opt/trellis-serve/$header,readonly")
         fi
         timeout --kill-after=10s 8m docker run --rm --name "$build_name" --network none \

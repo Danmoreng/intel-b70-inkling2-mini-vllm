@@ -1,0 +1,104 @@
+--- a/exl3_moe_m4.sycl
++++ b/exl3_moe_m4.sycl
+@@ -139,7 +139,7 @@
+ 
+ // ------------------------------------------------------------------------------------------------
+ // gate|up (+ SiLU + down input Hadamard). Threads: T = 4 * P  (proj x 2 strips of NT=4 tiles x P k-splits).
+-template <int K, int MR, int P, typename TIn, bool prepared = false>
++template <int K, int MR, int P, typename TIn, bool prepared = false, bool regions = false>
+ struct GateUpKernel {
+     const TIn* x; int x_stride;
+     const int64_t* ptrs;
+@@ -238,7 +238,7 @@
+                     acc.template select<32, 1>(0) += convert<float>(simd<uint32_t, 32>(words.template select<32, 1>(0)) ^ simd<uint32_t, 32>(prev.template select<32, 1>(32)));
+                     acc.template select<16, 1>(0) += convert<float>(simd<fp16, 16>(xr.template select<16, 1>(0)));
+ #else
+-                    GK::template step<0>(words, prev, xr, hacc, nullptr);
++                    GK::template step<0, regions>(words, prev, xr, hacc, nullptr);
+                     acc += convert<float>(hacc);
+ #endif
+                 }
+@@ -285,7 +285,7 @@
+ 
+ // ------------------------------------------------------------------------------------------------
+ // down: T = 2 * P (2 strips of NT=4 tiles x P k-splits); WG per (active expert, 128-col block of H).
+-template <int K, int MR, int P>
++template <int K, int MR, int P, bool regions = false>
+ struct DownKernel {
+     const fp16* abuf;
+     const int64_t* ptrs;
+@@ -355,7 +355,7 @@
+                 acc.template select<32, 1>(0) += convert<float>(simd<uint32_t, 32>(words.template select<32, 1>(0)) ^ simd<uint32_t, 32>(prev.template select<32, 1>(32)));
+                 acc.template select<16, 1>(0) += convert<float>(simd<fp16, 16>(xr.template select<16, 1>(0)));
+ #else
+-                GK::template step<0>(words, prev, xr, hacc, nullptr);
++                GK::template step<0, regions>(words, prev, xr, hacc, nullptr);
+                 acc += convert<float>(hacc);
+ #endif
+             }
+@@ -1095,22 +1095,22 @@
+     }
+ };
+ 
+-template <int K, int MR, int P, typename TIn, bool prepared = false>
++template <int K, int MR, int P, typename TIn, bool prepared = false, bool regions = false>
+ static void launch_gateup(sycl::queue& q, const TIn* x, int x_stride, const int64_t* ptrs, Route rt, fp16* abuf,
+                           int H, int I, const Geom& gm, int max_act) {
+-    GateUpKernel<K, MR, P, TIn, prepared> k{x, x_stride, ptrs, rt, abuf, H, I, gm.off_suh_g(), gm.off_svh_g(), gm.off_suh_d(),
++    GateUpKernel<K, MR, P, TIn, prepared, regions> k{x, x_stride, ptrs, rt, abuf, H, I, gm.off_suh_g(), gm.off_svh_g(), gm.off_suh_d(),
+                                   (int)((gm.blob() - gm.off_suh_g()) / 4)};
+     int T = 4 * P;
+     size_t n = (size_t)max_act * (I / 128) * T;
+     q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(n, T), k); });
+ }
+ 
+-template <int K, int MR, int P>
++template <int K, int MR, int P, bool regions = false>
+ static void launch_down(sycl::queue& q, const fp16* abuf, const int64_t* ptrs, Route rt, float* y, int H, int I,
+                         const Geom& gm, int max_act) {
+-    constexpr int RB = DownKernel<K, MR, P>::RB;
++    constexpr int RB = DownKernel<K, MR, P, regions>::RB;
+     TORCH_CHECK((I / 16) % P == 0 && ((I / 16) / P) % RB == 0, "moe down: I/16 split");
+-    DownKernel<K, MR, P> k{abuf, ptrs, rt, y, H, I, gm.gu_bytes(), gm.off_svh_d()};
++    DownKernel<K, MR, P, regions> k{abuf, ptrs, rt, y, H, I, gm.gu_bytes(), gm.off_svh_d()};
+     int T = 2 * P;
+     size_t n = (size_t)max_act * (H / 128) * T;
+     q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>(n, T), k); });
+@@ -1813,14 +1813,15 @@
+     const int64_t* pp = ptrs.data_ptr<int64_t>();
+     fp16* ab = reinterpret_cast<fp16*>(abuf.data_ptr());
+     TORCH_CHECK(K == 3 || K == 4, "moe: supported expert bits are 3 and 4");
++    const bool inkling_single = M == 1 && topk == 8 && pair_mode && !fill && H == 2304 && I == 1152 &&
++                                x.scalar_type() == at::kBFloat16;
+     if (K == 4) {
+         // Ornith: H=2048, I=512. Four splits give complete 128-value
+         // Hadamard blocks; the Flash-Next split counts 5/10 do not divide it.
+         TORCH_CHECK((H % 512 == 0 && I % 512 == 0) || (H == 2304 && I == 1152),
+                     "moe K=4: unsupported geometry");
+         if (!(g_debug_skip & 1)) {
+-            if (M == 1 && topk == 8 && pair_mode && !fill && H == 2304 && I == 1152 &&
+-                x.scalar_type() == at::kBFloat16) {
++            if (inkling_single) {
+                 auto transformed = at::empty({topk, 2, H}, x.options().dtype(at::kHalf));
+                 auto* data = reinterpret_cast<fp16*>(transformed.data_ptr());
+                 PrepareGateInput prepare{reinterpret_cast<const bf16*>(x.data_ptr()), topk_ids.data_ptr<int>(),
+@@ -1828,7 +1829,7 @@
+                 q.submit([&](sycl::handler& h) {
+                     h.parallel_for(sycl::nd_range<1>(topk * 2 * PrepareGateInput::tiles, 1), prepare);
+                 });
+-                launch_gateup<4, 1, 2, fp16, true>(q, data, H, pp, rb.rt, ab, H, I, gm, max_act);
++                launch_gateup<4, 1, 2, fp16, true, true>(q, data, H, pp, rb.rt, ab, H, I, gm, max_act);
+             } else if (x.scalar_type() == at::kHalf)
+                 gateup_dispatch_k4<fp16>(MR, q, reinterpret_cast<const fp16*>(x.data_ptr()), x.stride(0), pp, rb.rt, ab, H, I, gm, max_act);
+             else if (x.scalar_type() == at::kBFloat16)
+@@ -1846,7 +1847,9 @@
+     int dn_p_save = g_dn_p;
+     if (g_dn_p == 0) g_dn_p = M <= 1 ? 10 : 5;   // M=2: P=10 120.9 us vs P=5 112.8
+     if (!(g_debug_skip & 2)) {
+-        if (K == 4) down_dispatch_k4(MR, q, ab, pp, rb.rt, y.data_ptr<float>(), H, I, gm, max_act);
++        if (K == 4 && inkling_single)
++            launch_down<4, 1, 3, true>(q, ab, pp, rb.rt, y.data_ptr<float>(), H, I, gm, max_act);
++        else if (K == 4) down_dispatch_k4(MR, q, ab, pp, rb.rt, y.data_ptr<float>(), H, I, gm, max_act);
+         else down_dispatch<3>(MR, q, ab, pp, rb.rt, y.data_ptr<float>(), H, I, gm, max_act);
+     }
+     g_dn_p = dn_p_save;

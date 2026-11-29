@@ -1,0 +1,32 @@
+--- a/exl3_esimd.h
++++ b/exl3_esimd.h
+@@ -487,7 +487,7 @@
+     // accumulator layout: acc[((m * NP + jp) * 2 + h) * GV + lane]
+     static constexpr int ACC = MR * NP * 2 * GV;
+ 
+-    template <int u>
++    template <int u, bool regions = false>
+     static ESIMD_INLINE void step(simd<uint32_t, NT * W>& words, simd<uint32_t, NT * W>& prev,
+                                   simd<fp16, MR * 16>& xr, simd<fp16, ACC>& hacc, const fp16* lut) {
+         if constexpr (u < V) {
+@@ -503,7 +503,10 @@
+ #ifdef EXL3_LUT
+                 simd<fp16, GV> v = decode_lut<GV>(lut, tile_states<K, u, TP, PLANAR>(dw, pw));
+ #else
+-                simd<fp16, GV> v = decode_cb_h<CB, GV>(tile_states<K, u, TP, PLANAR>(dw, pw));
++                auto state = tile_states<K, u, TP, PLANAR>(dw, pw);
++                simd<fp16, GV> v;
++                if constexpr (regions && CB == 1) v = decode_mcg_regions<GV>(state);
++                else v = decode_cb_h<CB, GV>(state);
+ #endif
+ #pragma unroll
+                 for (int m = 0; m < MR; ++m) {
+@@ -511,7 +514,7 @@
+                     a += v * xr.template replicate_vs_w_hs<GV / P, 0, P, STR>(m * 16 + R0);
+                 }
+             }
+-            step<u + 1>(words, prev, xr, hacc, lut);
++            step<u + 1, regions>(words, prev, xr, hacc, lut);
+         }
+     }
+ 
