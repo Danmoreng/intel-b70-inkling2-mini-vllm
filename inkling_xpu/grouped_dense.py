@@ -59,6 +59,9 @@ class GroupedLinear:
         if projection.alpha is not None or projection.K % 32 != 0:
             raise ValueError("GroupedLinear requires group-32 INT8 projections")
         self.width = projection.N
+        self.N = projection.N
+        self.K = projection.K
+        self.alpha = None
         self.splits = splits
         n, k = projection.N, projection.K
         pad = -n % 16
@@ -66,6 +69,29 @@ class GroupedLinear:
         s = F.pad(projection.s[0], (0, 0, 0, pad))
         self.weights = q.reshape(-1, 16, k // 32, 8, 4).permute(0, 2, 3, 1, 4).contiguous()
         self.scales = s.reshape(-1, 16, k // 32).transpose(1, 2).contiguous()
+
+    @classmethod
+    def from_bf16(cls, weight: torch.Tensor, splits=6):
+        n, k = weight.shape
+        if k % 32 != 0:
+            raise ValueError("GroupedLinear.from_bf16 requires K divisible by 32")
+        g = weight.float().view(n, k // 32, 32)
+        sc = g.abs().amax(-1).clamp(min=1e-12) / 127.0
+        q = torch.round(g / sc[..., None]).clamp(-127, 127).to(torch.int8).view(n, k)
+        s = sc.to(torch.float16).view(n, k // 32)
+        obj = cls.__new__(cls)
+        obj.width = n
+        obj.N = n
+        obj.K = k
+        obj.alpha = None
+        obj.splits = splits
+        pad = -n % 16
+        if pad:
+            q = F.pad(q, (0, 0, 0, pad))
+            s = F.pad(s, (0, 0, 0, pad))
+        obj.weights = q.reshape(-1, 16, k // 32, 8, 4).permute(0, 2, 3, 1, 4).contiguous()
+        obj.scales = s.reshape(-1, 16, k // 32).transpose(1, 2).contiguous()
+        return obj
 
     def __call__(self, x):
         if x.shape[0] > 8:

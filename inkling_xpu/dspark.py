@@ -85,6 +85,15 @@ class InklingDraft:
         self.capacities = []
         slack = 64 if os.environ.get("INKLING2_RING_PREFIX", "0") == "1" else self.block * 2
         self.f_ring = torch.empty(slack, self.width, device=device, dtype=torch.bfloat16)
+        self.int8_lin = None
+        use_int8 = (
+            os.environ.get("INKLING2_DSPARK_INT8", "1") == "1"
+            and hasattr(torch.ops, "inkling_qkv")
+            and hasattr(torch.ops.inkling_qkv, "single")
+        )
+        if use_int8:
+            from .grouped_dense import GroupedLinear
+            self.int8_lin = {}
         for index in range(self.config["num_hidden_layers"]):
             p = f"layers.{index}."
             for group, stems in (
@@ -93,6 +102,14 @@ class InklingDraft:
                 ("mlp.gate_up", ["mlp.gate_proj", "mlp.up_proj"]),
             ):
                 self.w[p + group] = torch.cat([self.w.pop(p + stem + ".weight") for stem in stems])
+            if self.int8_lin is not None:
+                for key, sp in (
+                    ("self_attn.qkv", 2),
+                    ("self_attn.o_proj.weight", 4),
+                    ("mlp.gate_up", 1),
+                    ("mlp.down_proj.weight", 6),
+                ):
+                    self.int8_lin[p + key] = GroupedLinear.from_bf16(self.w.pop(p + key), splits=sp)
             length = self.window + slack if index in self.local else max_context
             self.capacities.append(length if index in self.local else 0)
             if grow_global and index not in self.local:
@@ -331,9 +348,13 @@ class InklingDraft:
         for i, kv in enumerate(self.kv):
             p = f"layers.{i}."
             h = norm(x, self.w[p + "input_layernorm.weight"])
+            qkv_out = (
+                self.int8_lin[p + "self_attn.qkv"](h)
+                if self.int8_lin is not None
+                else F.linear(h, self.w[p + "self_attn.qkv"])
+            )
             q, k, v = (
-                F.linear(h, self.w[p + "self_attn.qkv"])
-                .view(batch_size * self.block, -1, self.head)
+                qkv_out.view(batch_size * self.block, -1, self.head)
                 .split([self.heads, self.groups, self.groups], dim=1)
             )
             q = self.rotate(norm(q, self.w[p + "self_attn.q_norm.weight"]), rotation)
@@ -360,21 +381,37 @@ class InklingDraft:
                 q = q.transpose(0, 1).reshape(self.groups, -1, self.block, self.head)
                 h = F.scaled_dot_product_attention(q, keys, values)
                 h = h.reshape(self.heads, self.block, self.head).transpose(0, 1).reshape(self.block, -1)
-            projected = F.linear(h, self.w[p + "self_attn.o_proj.weight"])
+            projected = (
+                self.int8_lin[p + "self_attn.o_proj.weight"](h)
+                if self.int8_lin is not None
+                else F.linear(h, self.w[p + "self_attn.o_proj.weight"])
+            )
             if self.reference_math:
                 x = x.to(torch.bfloat16).float() + projected.float()
             else:
                 x = x + projected
             h = norm(x, self.w[p + "post_attention_layernorm.weight"])
-            gate, up = F.linear(h, self.w[p + "mlp.gate_up"]).chunk(2, -1)
+            gate, up = (
+                self.int8_lin[p + "mlp.gate_up"](h)
+                if self.int8_lin is not None
+                else F.linear(h, self.w[p + "mlp.gate_up"])
+            ).chunk(2, -1)
             if self.reference_math:
                 activated = (F.silu(gate.float()) * up.float()).to(torch.bfloat16)
-                x = (
-                    x.to(torch.bfloat16).float()
-                    + F.linear(activated, self.w[p + "mlp.down_proj.weight"]).float()
+                down_out = (
+                    self.int8_lin[p + "mlp.down_proj.weight"](activated)
+                    if self.int8_lin is not None
+                    else F.linear(activated, self.w[p + "mlp.down_proj.weight"])
                 )
+                x = x.to(torch.bfloat16).float() + down_out.float()
             else:
-                x = x + F.linear(F.silu(gate) * up, self.w[p + "mlp.down_proj.weight"])
+                activated = F.silu(gate) * up
+                down_out = (
+                    self.int8_lin[p + "mlp.down_proj.weight"](activated)
+                    if self.int8_lin is not None
+                    else F.linear(activated, self.w[p + "mlp.down_proj.weight"])
+                )
+                x = x + down_out
         hidden = norm(x.view(batch_size, self.block, -1)[:, 1:steps + 1].reshape(-1, self.width),
                       self.w["norm.weight"])
         projection = self.head_projection if drafts is None else None

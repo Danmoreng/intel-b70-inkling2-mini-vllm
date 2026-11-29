@@ -154,6 +154,16 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
         if self.trace_batch:
             logging.getLogger(__name__).warning("Inkling native ragged XMX batching enabled=%s", self.fast_batch)
         if self.want_dspark:
+            if (
+                os.environ.get("INKLING2_LM_HEAD_XMX", "1") == "1"
+                and os.environ.get("INKLING2_DRAFT_VOCAB_LIMIT", "0") == "0"
+                and hasattr(torch.ops, "inkling_qkv")
+                and hasattr(torch.ops.inkling_qkv, "single")
+            ):
+                from .grouped_dense import GroupedLinear
+                self.lm_q8 = GroupedLinear(self.lm_q8, splits=1)
+                self.lm_head.quant_method.q8 = self.lm_q8
+                torch.xpu.empty_cache()
             from .dspark import InklingDraft
             self.draft = InklingDraft(self.checkpoint, device, self.max_context, grow_global=self.n_slots > 1)
             self.draft.bind_target_head(self.lm_q8)
