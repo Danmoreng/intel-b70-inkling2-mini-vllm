@@ -1,0 +1,444 @@
+--- a/exl3_moe_single.sycl
++++ b/exl3_moe_single.sycl
+@@ -680,6 +680,293 @@
+     }
+ };
+ 
++static ESIMD_INLINE simd<uint32_t, 128> load_tr128(const uint32_t* p) {
++    constexpr auto tr_props = properties{cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>};
++    simd<uint32_t, 128> out;
++    out.template select<64, 1>(0) = block_load<uint32_t, 64>(p, tr_props);
++    out.template select<64, 1>(64) = block_load<uint32_t, 64>(p + 64, tr_props);
++    return out;
++}
++
++// Specialized decode DPAS kernels (K=4, MB=4, NT=4, GRF=128):
++// - Zero SLM_A and zero K-loop barriers (reads L1-resident blocked [2][H/16][8][16] shared inputs directly)
++// - Decodes 1 trellis tile at a time (saves 24 GRFs, overlaps XMX with ALU decode)
++// - Enables decode_mcg_regions for K=4 MCG codebook
++// - Adaptive XMX DPAS repeat count (RC = 1 / 2 / 4) matching actual expert row count
++// - Streaming L1-uncached / L2-cached hints on trellis weights to preserve inputs/ablk in L1
++struct GateUpTinyDpasKernel {
++    const fp16* x;                  // [2][H/16][8][16] fp16 Hadamard-transformed inputs
++    const int64_t* ptrs;
++    Route rt;
++    const int* blk_a; const int* n_blk;
++    fp16* ablk;                     // [blocks][I/16][4][16]
++    int H, I;
++    size_t off_svh_g, off_suh_d;
++    int partitions;
++
++    static constexpr int K = 4, MB = 4, NT = 4, W = Geo<4>::WORDS;
++    static constexpr int GPB = 128 / (NT * 16);
++    static constexpr int SLM_E = MB * 256 * 4;
++
++    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
++        slm_init<SLM_E>();
++        int t = it.get_local_id(0), T = it.get_local_range(0);
++        int b = it.get_group(0) / partitions;
++        int part = it.get_group(0) % partitions;
++        if (b >= n_blk[0]) return;
++        int a = blk_a[b];
++        int e, s0, cnt;
++        rt.get(a, e, s0, cnt);
++        int r0 = (b - rt.act_pstart[a] / MB) * MB;
++        int rows = cnt - r0; if (rows > MB) rows = MB;
++        const uint8_t* base = reinterpret_cast<const uint8_t*>(ptrs[e]);
++        const uint32_t* tr = reinterpret_cast<const uint32_t*>(base);
++        int half = T / 2;
++        int proj = t / half, grp = t % half;
++        int tiles_n = 2 * I / 16;
++        int part_cols = I / partitions;
++        int tile_n0 = proj * (I / 16) + part * (part_cols / 16) + grp * NT;
++        int tk = H / 16;
++        const fp16* xp = x + (size_t)proj * tk * 128;
++
++        int tok0 = rt.tok(s0 + r0);
++        int tok1 = rows > 1 ? rt.tok(s0 + r0 + 1) : 0;
++        int tok2 = rows > 2 ? rt.tok(s0 + r0 + 2) : 0;
++        int tok3 = rows > 3 ? rt.tok(s0 + r0 + 3) : 0;
++
++        simd<uint32_t, NT * W> wnext = load_tr128(tr + (size_t)tile_n0 * W);
++        simd<float, NT * MB * 16> acc = 0.0f;
++
++        if (rows == 1) {
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                if (r + 1 < tk)
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                simd<fp16, 16> A = block_load<fp16, 16>(xp + (size_t)r * 128 + tok0 * 16);
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<16, 1>(j * MB * 16);
++                    c = xmx::dpas<8, 1, float, float, fp16, fp16>(simd<float, 16>(c), Bv, A);
++                }
++            }
++        } else if (rows == 2) {
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                if (r + 1 < tk)
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                simd<fp16, 32> A;
++                const fp16* xr = xp + (size_t)r * 128;
++                A.template select<16, 1>(0) = block_load<fp16, 16>(xr + tok0 * 16);
++                A.template select<16, 1>(16) = block_load<fp16, 16>(xr + tok1 * 16);
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<32, 1>(j * MB * 16);
++                    c = xmx::dpas<8, 2, float, float, fp16, fp16>(simd<float, 32>(c), Bv, A);
++                }
++            }
++        } else {
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                if (r + 1 < tk)
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                simd<fp16, 64> A = 0;
++                const fp16* xr = xp + (size_t)r * 128;
++                A.template select<16, 1>(0) = block_load<fp16, 16>(xr + tok0 * 16);
++                A.template select<16, 1>(16) = block_load<fp16, 16>(xr + tok1 * 16);
++                A.template select<16, 1>(32) = block_load<fp16, 16>(xr + tok2 * 16);
++                if (rows > 3) A.template select<16, 1>(48) = block_load<fp16, 16>(xr + tok3 * 16);
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<64, 1>(j * 64);
++                    c = xmx::dpas<8, 4, float, float, fp16, fp16>(simd<float, 64>(c), Bv, A);
++                }
++            }
++        }
++
++        const fp16* svg = reinterpret_cast<const fp16*>(base + off_svh_g);
++        const fp16* sud = reinterpret_cast<const fp16*>(base + off_suh_d);
++        int tk_d = I / 16;
++        for (int local_nb = 0; local_nb < part_cols / 128; ++local_nb) {
++            if (local_nb > 0) barrier();
++            if (grp / GPB == local_nb) {
++                int hf = grp % GPB;
++                for (int m = 0; m < rows; ++m) {
++                    simd<float, NT * 16> o;
++#pragma unroll
++                    for (int j = 0; j < NT; ++j) o.template select<16, 1>(j * 16) = acc.template select<16, 1>((j * MB + m) * 16);
++                    slm_block_store<float, NT * 16>((m * 256 + proj * 128 + hf * NT * 16) * 4, o);
++                }
++            }
++            barrier();
++            const int nb = part * (part_cols / 128) + local_nb;
++            for (int m = t; m < rows; m += T) {
++                simd<float, 128> g = slm_block_load<float, 128>((m * 256) * 4);
++                simd<float, 128> u = slm_block_load<float, 128>((m * 256 + 128) * 4);
++                fwht128(g); fwht128(u);
++                g = convert<float>(convert<fp16>(g * kRsqrt128 * convert<float>(block_load<fp16, 128>(svg + nb * 128))));
++                u = convert<float>(convert<fp16>(u * kRsqrt128 * convert<float>(block_load<fp16, 128>(svg + I + nb * 128))));
++                simd<float, 128> act = expert_activation(g, u);
++                act = convert<float>(convert<fp16>(act));
++                act = convert<float>(convert<fp16>(act * convert<float>(block_load<fp16, 128>(sud + nb * 128))));
++                fwht128(act);
++                simd<fp16, 128> ah = convert<fp16>(act * kRsqrt128);
++#pragma unroll
++                for (int i = 0; i < 8; ++i)
++                    block_store<fp16, 16>(ablk + (((size_t)b * tk_d + nb * 8 + i) * MB + m) * 16, ah.template select<16, 1>(i * 16));
++            }
++        }
++    }
++};
++
++struct DownTinyDpasKernel {
++    const fp16* ablk;
++    const int64_t* ptrs;
++    Route rt;
++    const int* blk_a; const int* n_blk;
++    float* y;
++    int H, I;
++    size_t off_d, off_svh_d;
++    int partitions;
++
++    static constexpr int K = 4, MB = 4, NT = 4, W = Geo<4>::WORDS;
++    static constexpr int GPB = 128 / (NT * 16);
++    static constexpr int SLM_E = MB * 128 * 4;
++
++    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
++        slm_init<SLM_E>();
++        int t = it.get_local_id(0), T = it.get_local_range(0);
++        int wg = it.get_group(0);
++        int b = wg / partitions, qd = wg % partitions;
++        if (b >= n_blk[0]) return;
++        int a = blk_a[b];
++        int e, s0, cnt;
++        rt.get(a, e, s0, cnt);
++        int r0 = (b - rt.act_pstart[a] / MB) * MB;
++        int rows = cnt - r0; if (rows > MB) rows = MB;
++        const uint8_t* base = reinterpret_cast<const uint8_t*>(ptrs[e]);
++        const uint32_t* tr = reinterpret_cast<const uint32_t*>(base + off_d);
++        int tiles_n = H / 16, tk = I / 16;
++        int qcols = H / partitions;
++        int tile_n0 = qd * (qcols / 16) + t * NT;
++
++        simd<uint32_t, NT * W> wnext = load_tr128(tr + (size_t)tile_n0 * W);
++        simd<float, NT * MB * 16> acc = 0.0f;
++
++        if (rows == 1) {
++            simd<fp16, 16> anext = block_load<fp16, 16>(ablk + ((size_t)b * tk) * MB * 16);
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                simd<fp16, 16> A = anext;
++                if (r + 1 < tk) {
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                    anext = block_load<fp16, 16>(ablk + (((size_t)b * tk + r + 1) * MB) * 16);
++                }
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<16, 1>(j * MB * 16);
++                    c = xmx::dpas<8, 1, float, float, fp16, fp16>(simd<float, 16>(c), Bv, A);
++                }
++            }
++        } else if (rows == 2) {
++            simd<fp16, 32> anext = block_load<fp16, 32>(ablk + ((size_t)b * tk) * MB * 16);
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                simd<fp16, 32> A = anext;
++                if (r + 1 < tk) {
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                    anext = block_load<fp16, 32>(ablk + (((size_t)b * tk + r + 1) * MB) * 16);
++                }
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<32, 1>(j * MB * 16);
++                    c = xmx::dpas<8, 2, float, float, fp16, fp16>(simd<float, 32>(c), Bv, A);
++                }
++            }
++        } else {
++            simd<fp16, 64> anext = block_load<fp16, 64>(ablk + ((size_t)b * tk) * MB * 16);
++#pragma unroll 1
++            for (int r = 0; r < tk; ++r) {
++                simd<uint32_t, NT * W> words = wnext;
++                simd<fp16, 64> A = anext;
++                if (rows == 3) A.template select<16, 1>(48) = 0;
++                if (r + 1 < tk) {
++                    wnext = load_tr128(tr + ((size_t)(r + 1) * tiles_n + tile_n0) * W);
++                    anext = block_load<fp16, 64>(ablk + (((size_t)b * tk + r + 1) * MB) * 16);
++                }
++#pragma unroll
++                for (int j = 0; j < NT; ++j) {
++                    simd<uint32_t, W> dw = words.template select<W, 1>(j * W);
++                    simd<uint32_t, W> pw;
++                    pw.template select<W - 1, 1>(1) = dw.template select<W - 1, 1>(0);
++                    pw[0] = dw[W - 1];
++                    simd<fp16, 256> Bv;
++                    DpasKernel<4, moe_codebook, 32, 1>::template build_k4<true>(dw, pw, Bv);
++                    auto c = acc.template select<64, 1>(j * 64);
++                    c = xmx::dpas<8, 4, float, float, fp16, fp16>(simd<float, 64>(c), Bv, A);
++                }
++            }
++        }
++
++        const fp16* svd = reinterpret_cast<const fp16*>(base + off_svh_d);
++        for (int nbl = 0; nbl < qcols / 128; ++nbl) {
++            if (nbl > 0) barrier();
++            if (t / GPB == nbl) {
++                int hf = t % GPB;
++                for (int m = 0; m < rows; ++m) {
++                    simd<float, NT * 16> o;
++#pragma unroll
++                    for (int j = 0; j < NT; ++j) o.template select<16, 1>(j * 16) = acc.template select<16, 1>((j * MB + m) * 16);
++                    slm_block_store<float, NT * 16>((m * 128 + hf * NT * 16) * 4, o);
++                }
++            }
++            barrier();
++            int nb = qd * (qcols / 128) + nbl;
++            for (int m = t; m < rows; m += T) {
++                simd<float, 128> v = slm_block_load<float, 128>(m * 128 * 4);
++                fwht128(v);
++                float w = rt.pair_w[s0 + r0 + m];
++                v = v * (kRsqrt128 * w) * convert<float>(block_load<fp16, 128>(svd + nb * 128));
++                block_store<float, 128>(y + (size_t)(s0 + r0 + m) * H + nb * 128, v);
++            }
++        }
++    }
++};
++
+ // ------------------------------------------------------------------------------------------------
+ // Routing: one work-group of 1024 work-items (any number of pairs; loops with stride 1024).
+ // One lane per routed pair. Rank by (expert, original pair index) without
+@@ -687,7 +974,7 @@
+ static void align_small(sycl::queue &q, const int *ids, const float *weights, int pairs, int topk,
+                         int *experts, int *starts, int *counts, int *active, int *padded_starts, int *tokens,
+                         float *sorted_weights, int *permutation, int *blocks = nullptr,
+-                        int *nblocks = nullptr) {
++                        int *nblocks = nullptr, int mb = 8) {
+     q.submit([&](sycl::handler &h) {
+         sycl::local_accessor<int, 1> order(sycl::range<1>(64), h);
+         sycl::local_accessor<int, 1> histogram(sycl::range<1>(64), h);
+@@ -717,18 +1004,23 @@
+             int cnt = histogram[lane], has = cnt > 0 ? 1 : 0;
+             int a = sycl::exclusive_scan_over_group(it.get_group(), has, sycl::plus<int>());
+             int n = sycl::reduce_over_group(it.get_group(), has, sycl::plus<int>());
++            int nb_e = (blocks && has) ? (cnt + mb - 1) / mb : 0;
++            int b0 = sycl::exclusive_scan_over_group(it.get_group(), nb_e, sycl::plus<int>());
++            int nb_tot = sycl::reduce_over_group(it.get_group(), nb_e, sycl::plus<int>());
+             if (has) {
+                 experts[a] = order[lane];
+                 starts[a] = lane;
+                 counts[a] = cnt;
+-                padded_starts[a] = blocks ? a * 8 : lane;
+-                if (blocks)
+-                    blocks[a] = a;
++                padded_starts[a] = blocks ? b0 * mb : lane;
++                if (blocks) {
++                    for (int bi = 0; bi < nb_e; ++bi)
++                        blocks[b0 + bi] = a;
++                }
+             }
+             if (lane == 0) {
+                 active[0] = n;
+                 if (nblocks)
+-                    nblocks[0] = n;
++                    nblocks[0] = nb_tot;
+             }
+         });
+     });
+@@ -1319,7 +1611,7 @@
+ }
+ 
+ // Inkling layers may share the two input-scale vectors across every expert.
+-template <typename TIn> struct SharedInputHadamard {
++template <typename TIn, bool blocked = false> struct SharedInputHadamard {
+     const TIn *x;
+     const fp16 *scales;
+     fp16 *result;
+@@ -1340,10 +1632,72 @@
+             auto scale = convert<float>(block_load<fp16, 128>(scales + proj * hidden + col));
+             auto v = convert<float>(convert<fp16>(values * scale));
+             fwht128(v);
+-            block_store<fp16, 128>(result + ((size_t)token * 2 + proj) * hidden + col, convert<fp16>(v * kRsqrt128));
++            auto vh = convert<fp16>(v * kRsqrt128);
++            if constexpr (blocked) {
++                const int tk = hidden / 16;
++                const int r0 = col / 16;
++#pragma unroll
++                for (int i = 0; i < 8; ++i)
++                    block_store<fp16, 16>(result + (((size_t)proj * tk + r0 + i) * 8 + token) * 16,
++                                          vh.template select<16, 1>(i * 16));
++            } else {
++                block_store<fp16, 128>(result + ((size_t)token * 2 + proj) * hidden + col, vh);
++            }
+         }
+     }
+ };
++
++static at::Tensor moe_tiny_decode(const at::Tensor &x, const at::Tensor &topk_ids, const at::Tensor &topk_w,
++                                  const at::Tensor &ptrs, const Geom &gm, int E, at::Tensor &out,
++                                  const at::Tensor &inputs) {
++    auto& q = queue_of(x);
++    int M = x.size(0), H = gm.H, I = gm.I, topk = topk_ids.size(1), npairs = M * topk;
++    constexpr int MB = 4;
++    const int partitions = tiny_dn;
++    const int gate_parts = tiny_gu;
++    auto rb = make_route(x, npairs, E, MB);
++    // For M <= 8, sum_e ceil(c_e / 4) <= npairs (every block has at least 1 pair).
++    int max_blk = npairs;
++    align_small(q, topk_ids.data_ptr<int>(), topk_w.data_ptr<float>(), npairs, topk, rb.act_expert,
++                rb.act_start, rb.act_cnt, rb.n_act, rb.act_pstart, rb.pair_tok, rb.pair_w, rb.pair_of,
++                rb.blk_a, rb.n_blk, MB);
++    auto ablk = at::empty({(int64_t)max_blk * (I / 16) * MB * 16}, x.options().dtype(at::kHalf));
++    auto y = at::empty({npairs, H}, x.options().dtype(at::kFloat));
++    const int64_t* pp = ptrs.data_ptr<int64_t>();
++#ifndef M4_GRF
++#define M4_GRF 128
++#endif
++    sycl::ext::oneapi::experimental::properties props{sycl::ext::intel::experimental::grf_size<M4_GRF>};
++    int T1 = 2 * (I / gate_parts / 16) / GateUpTinyDpasKernel::NT;
++    if (!(g_debug_skip & 1)) {
++        GateUpTinyDpasKernel k{reinterpret_cast<const fp16*>(inputs.data_ptr()), pp, rb.rt, rb.blk_a, rb.n_blk,
++                               reinterpret_cast<fp16*>(ablk.data_ptr()), H, I, gm.off_svh_g(), gm.off_suh_d(),
++                               gate_parts};
++        q.submit([&](sycl::handler& h) {
++            h.parallel_for(sycl::nd_range<1>((size_t)max_blk * gate_parts * T1, T1), props, k);
++        });
++    }
++    int T2 = (H / partitions / 16) / DownTinyDpasKernel::NT;
++    if (!(g_debug_skip & 2)) {
++        DownTinyDpasKernel kd{reinterpret_cast<const fp16*>(ablk.data_ptr()), pp, rb.rt, rb.blk_a, rb.n_blk,
++                              y.data_ptr<float>(), H, I, gm.gu_bytes(), gm.off_svh_d(), partitions};
++        q.submit([&](sycl::handler& h) {
++            h.parallel_for(sycl::nd_range<1>((size_t)max_blk * partitions * T2, T2), props, kd);
++        });
++    }
++    int n = M * (H / 128), local = 8;
++    auto run_c = [&](auto tag) {
++        using TO = decltype(tag);
++        CombineKernel<TO, float> ck{y.data_ptr<float>(), rb.pair_of, reinterpret_cast<TO*>(out.data_ptr()),
++                                    M, H, topk, (int)out.stride(0)};
++        q.submit([&](sycl::handler& h) { h.parallel_for(sycl::nd_range<1>((n + local - 1) / local * local, local), ck); });
++    };
++    if (!(g_debug_skip & 4)) {
++        if (x.scalar_type() == at::kHalf) run_c(fp16{});
++        else run_c(bf16{});
++    }
++    return out;
++}
+ 
+ template <bool decode>
+ static at::Tensor moe_shared_input(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor ptrs, at::Tensor scales) {
+@@ -1358,13 +1712,14 @@
+     for (const auto &t : {ptrs, ids, weights, scales}) {
+         TORCH_CHECK(t.device() == x.device() && t.is_contiguous());
+     }
+-    auto inputs = at::empty({rows, 4608}, x.options().dtype(at::kHalf));
++    auto inputs = decode ? at::empty({2, 144, 8, 16}, x.options().dtype(at::kHalf))
++                         : at::empty({rows, 4608}, x.options().dtype(at::kHalf));
+     auto &q = queue_of(x);
+     auto prepare = [&](auto tag) {
+         using TIn = decltype(tag);
+-        SharedInputHadamard<TIn> op{reinterpret_cast<const TIn *>(x.data_ptr()),
+-                                    reinterpret_cast<const fp16 *>(scales.data_ptr()),
+-                                    reinterpret_cast<fp16 *>(inputs.data_ptr()), 2304};
++        SharedInputHadamard<TIn, decode> op{reinterpret_cast<const TIn *>(x.data_ptr()),
++                                            reinterpret_cast<const fp16 *>(scales.data_ptr()),
++                                            reinterpret_cast<fp16 *>(inputs.data_ptr()), 2304};
+         size_t items = rows * 18;
+         // Each token contributes exactly eighteen independent 128-value blocks.
+         q.submit([&](sycl::handler &h) { h.parallel_for(sycl::nd_range<1>(items, 2), op); });
+@@ -1377,7 +1732,7 @@
+         prepare(bf16{});
+     auto out = at::empty(x.sizes(), x.options().dtype(x.scalar_type() == at::kHalf ? at::kHalf : at::kBFloat16));
+     if constexpr (decode)
+-        return moe_prefill<4, true, 8, true>(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
++        return moe_tiny_decode(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
+     else
+         return moe_prefill<4, false, 64, true>(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
+ }

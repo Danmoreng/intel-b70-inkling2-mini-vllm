@@ -60,10 +60,11 @@ if [[ "$mode" == exl3 ]]; then
     ln -sfn ../trellis-serve/xpu/exl3xpu .work/python/inkling_trellis
     tile_profile=${INKLING2_EXL3_TILE_ROWS:-16}
     case "$tile_profile" in
-        16|32|48|32-48|32-64|32-64-mcg) ;;
-        *) echo 'Use 16, 32, 48, 32-48, 32-64 or 32-64-mcg tile rows.' >&2; exit 2 ;;
+        16|32|48|32-48|32-64|32-64-mcg|32-64-mcg-m4) ;;
+        *) echo 'Use 16, 32, 48, 32-48, 32-64, 32-64-mcg or 32-64-mcg-m4 tile rows.' >&2; exit 2 ;;
     esac
-    tile_rows=${tile_profile%-mcg}
+    tile_rows=${tile_profile%-m4}
+    tile_rows=${tile_rows%-mcg}
     lib_name=inkling2-exl3-moe.so
     if [[ "$tile_profile" != 16 ]]; then
         lib_name="inkling2-exl3-moe-mb$tile_profile.so"
@@ -74,22 +75,30 @@ if [[ "$mode" == exl3 ]]; then
         # The pinned vendor wrapper filters compiler output and then checks
         # the output path. Only a fresh compiler artifact can pass that check.
         rm -f -- "$output/$lib_name.new"
-        patch --silent --batch --fuzz=0 --output="$output/exl3_moe_single.sycl" "$vendor/$source_file" \
+        staged_moe="$output/exl3_moe_single.sycl"
+        if [[ "$tile_profile" == 32-64-mcg-m4 ]]; then
+            staged_moe="$output/exl3_moe_m4.sycl"
+        fi
+        patch --silent --batch --fuzz=0 --output="$staged_moe" "$vendor/$source_file" \
             "$PWD/patches/trellis-inkling-exl3-single-row.patch"
         header_mount=()
         if [[ "$tile_rows" == 32-48 || "$tile_rows" == 32-64 ]]; then
-            patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" < "$PWD/patches/trellis-inkling-exl3-large-prefill.patch"
+            patch --silent --batch --fuzz=0 "$staged_moe" < "$PWD/patches/trellis-inkling-exl3-large-prefill.patch"
             if [[ "$tile_rows" == 32-64 ]]; then
-                patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" < "$PWD/patches/trellis-inkling-exl3-reuse-slm.patch"
-                patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" < "$PWD/patches/trellis-inkling-exl3-shared-input.patch"
+                patch --silent --batch --fuzz=0 "$staged_moe" < "$PWD/patches/trellis-inkling-exl3-reuse-slm.patch"
+                patch --silent --batch --fuzz=0 "$staged_moe" < "$PWD/patches/trellis-inkling-exl3-shared-input.patch"
             fi
             tile_rows=32
         fi
-        if [[ "$tile_profile" == 32-64-mcg ]]; then
-            patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" \
+        if [[ "${tile_profile%-m4}" == 32-64-mcg ]]; then
+            patch --silent --batch --fuzz=0 "$staged_moe" \
                 < "$PWD/patches/trellis-inkling-exl3-prefill-mcg-regions.patch"
-            patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" \
+            patch --silent --batch --fuzz=0 "$staged_moe" \
                 < "$PWD/patches/trellis-inkling-exl3-shared-decode.patch"
+            if [[ "$tile_profile" == 32-64-mcg-m4 ]]; then
+                patch --silent --batch --fuzz=0 "$staged_moe" \
+                    < "$PWD/patches/trellis-inkling-exl3-tiny-decode.patch"
+            fi
             header=xpu/csrc/exl3_esimd.h
             patched_header="$output/exl3_esimd_mcg.h"
             patch --silent --batch --fuzz=0 --output="$patched_header" "$vendor/$header" \
@@ -99,7 +108,7 @@ if [[ "$mode" == exl3 ]]; then
         timeout --kill-after=10s 8m docker run --rm --name "$build_name" --network none \
             --cpus 4 --memory 6g --user "$owner" \
             --mount "type=bind,source=$vendor,target=/opt/trellis-serve,readonly" \
-            --mount "type=bind,source=$output/exl3_moe_single.sycl,target=/opt/trellis-serve/$source_file,readonly" \
+            --mount "type=bind,source=$staged_moe,target=/opt/trellis-serve/$source_file,readonly" \
             "${header_mount[@]}" --mount "type=bind,source=$output,target=/build" \
             --env "EXL3_MOE_OUT=$build_lib.new" --env "EXL3_MOE_FLAGS=-DEXL3_INKLING2 -DEXL3_MOE_PREFILL_MB=$tile_rows" \
             --entrypoint /bin/bash "$builder" /opt/trellis-serve/xpu/scripts/build_moe.sh \

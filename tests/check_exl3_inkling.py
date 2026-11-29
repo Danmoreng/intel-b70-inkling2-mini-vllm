@@ -46,6 +46,7 @@ def main():
     if args.small_dpas:
         ops().moe_set_tiny_dpas(4, 9, 18)
     shared = getattr(ops(), "moe_shared_prefill", None)
+    shared_decode = getattr(ops(), "moe_shared_decode", None)
     common_scales = all(torch.equal(scales, expert_scales[0]) for scales in expert_scales)
     scales_device = expert_scales[0].to("xpu") if shared is not None and common_scales else None
     kernel = ops().moe_forward
@@ -66,6 +67,10 @@ def main():
                 shared_output = shared(*device_inputs, expert_ptrs, scales_device).cpu().float()
                 assert torch.equal(output, shared_output), "Shared input transform changed expert output"
                 print(f"shared-input parity layer={layer} dtype={dtype} tokens={tokens}", flush=True)
+            if args.small_dpas and 4 <= tokens <= 8 and scales_device is not None and shared_decode is not None:
+                decoded = shared_decode(*device_inputs, expert_ptrs, scales_device).cpu().float()
+                assert torch.equal(output, decoded), "Shared decode changed expert output"
+                print(f"shared-decode parity layer={layer} dtype={dtype} tokens={tokens}", flush=True)
             torch.xpu.synchronize()
             started = perf_counter()
             for _ in range(10):

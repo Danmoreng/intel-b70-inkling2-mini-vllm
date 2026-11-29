@@ -75,7 +75,8 @@ esac
 export INKLING2_VLLM_KV_TYPE=fp8_e4m3 INKLING2_EXL3_PAIR_MAX=8
 expert_lib=/lab/.work/build/inkling2-exl3-moe-mb32.so
 if [[ ${INKLING2_PREFILL_PROFILE:-reference} == optimized ]]; then
-    for large_prefill_lib in /lab/.work/build/inkling2-exl3-moe-mb32-{64,48}.so; do
+    for large_prefill_lib in /lab/.work/build/inkling2-exl3-moe-mb32-64-mcg-m4.so \
+                             /lab/.work/build/inkling2-exl3-moe-mb32-{64,48}.so; do
         if [[ -s "${large_prefill_lib#/lab/}" ]]; then
             expert_lib=$large_prefill_lib
             break
