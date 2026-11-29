@@ -124,7 +124,8 @@ std::vector<at::Tensor> route_small(const at::Tensor &x, const at::Tensor &weigh
 at::Tensor control_many(const at::Tensor &cur, const at::Tensor &msg, const at::Tensor &norm,
                         const at::Tensor &down, const at::Tensor &ds, const at::Tensor &up,
                         const at::Tensor &us, int64_t first, int64_t count) {
-    constexpr int D = 2304, K = 4608, R = 64, WG = 32;
+    constexpr int D = 2304, K = 4608, R = 64;
+    constexpr int D_BLOCKS = 36, UP_WG = 64, DN_WG = 64;
     TORCH_CHECK((count == 3 && first == 0) || (count == 1 && first == 3));
     const int M = cur.size(1), C = count, N = cur.size(0), NW = norm.size(0);
     TORCH_CHECK(M >= 1 && M <= 32 && (N == 1 || N == C) && (NW == 1 || NW == C));
@@ -137,69 +138,132 @@ at::Tensor control_many(const at::Tensor &cur, const at::Tensor &msg, const at::
                 ds.scalar_type() == at::kHalf && ds.sizes() == at::IntArrayRef({4, R, K / 32}) &&
                 up.scalar_type() == at::kChar && up.sizes() == at::IntArrayRef({4, 2, R, D}) &&
                 us.scalar_type() == at::kHalf && us.sizes() == at::IntArrayRef({4, 2, 2, D}));
-    auto inputs = at::empty({C, M, K}, cur.options()), hidden = at::empty({C, M, R}, cur.options());
-    auto mixed = at::empty({C, M, D}, cur.options()), output = at::empty_like(mixed);
+    auto &q = c10::xpu::getCurrentXPUStream(cur.device().index()).queue();
     const auto *a = cur.data_ptr<float>(), *b = msg.data_ptr<float>(), *w = norm.data_ptr<float>();
     const auto *dq = down.data_ptr<int8_t>(), *uq = up.data_ptr<int8_t>();
     const auto *dsc = reinterpret_cast<const sycl::half *>(ds.data_ptr()),
                *usc = reinterpret_cast<const sycl::half *>(us.data_ptr());
-    auto *inp = inputs.data_ptr<float>(), *z = hidden.data_ptr<float>(), *mix = mixed.data_ptr<float>(),
-         *out = output.data_ptr<float>();
-    auto &q = c10::xpu::getCurrentXPUStream(cur.device().index()).queue();
-    q.parallel_for(sycl::nd_range<1>(C * M * 2 * lanes, lanes), [=](sycl::nd_item<1> it) {
-        int group = it.get_group(0), lane = it.get_local_id(0), g = group / 2, ch = g / M, row = g % M;
-        auto *src = group % 2 ? b + ((first + ch) * M + row) * D : a + ((N == 1 ? 0 : ch) * M + row) * D;
-        float sum = 0;
-        for (int d = lane; d < D; d += lanes)
-            sum += src[d] * src[d];
-        float inv =
-            sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) / D + 1e-6f);
-        for (int d = lane; d < D; d += lanes)
-            inp[group * D + d] = src[d] * inv;
+    auto inv_ab = at::empty({C * M * 2}, cur.options());
+    auto hidden = at::empty({C, M, R}, cur.options());
+    auto mixed = at::empty({C, M, D}, cur.options());
+    auto part_ss = at::empty({C * M, D_BLOCKS}, cur.options());
+    auto output = at::empty_like(mixed);
+    auto *invp = inv_ab.data_ptr<float>(), *z = hidden.data_ptr<float>(), *mix = mixed.data_ptr<float>(),
+         *ssp = part_ss.data_ptr<float>(), *out = output.data_ptr<float>();
+    // 1) Inverse RMS scalars for cur and msg (writes only 2*C*M floats, zero 4608-wide temp buffer).
+    q.parallel_for(sycl::nd_range<1>(C * M * 2 * lanes, lanes),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                       int group = it.get_group(0), lane = it.get_local_id(0), g = group / 2, ch = g / M,
+                           row = g % M;
+                       const float *src = (group & 1) ? b + ((first + ch) * M + row) * D
+                                                      : a + ((N == 1 ? 0 : ch) * M + row) * D;
+                       const auto *src4 = reinterpret_cast<const sycl::vec<float, 4> *>(src);
+                       sycl::vec<float, 4> acc(0.f);
+                       for (int i = lane; i < D / 4; i += lanes)
+                           acc += src4[i] * src4[i];
+                       float sum = sycl::reduce_over_group(
+                           it.get_group(), acc[0] + acc[1] + acc[2] + acc[3], sycl::plus<float>());
+                       if (lane == 0)
+                           invp[group] = sycl::rsqrt(sum / D + 1e-6f);
+                   });
+    // 2) Down projection: one WG per (ch, r, m) with M consecutive for L2 weight locality.
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> red(sycl::range<1>(8), h);
+        h.parallel_for(sycl::nd_range<1>(C * R * M * DN_WG, DN_WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                           int g = it.get_group(0), lane = it.get_local_id(0);
+                           int m = g % M, cr = g / M, ch = cr / R, r = cr % R;
+                           int ctrl = first + ch, wr = ctrl * R + r;
+                           int ach = (N == 1) ? 0 : ch;
+                           const auto *w_a = reinterpret_cast<const sycl::vec<int8_t, 8> *>(dq + wr * K);
+                           const auto *w_b = reinterpret_cast<const sycl::vec<int8_t, 8> *>(dq + wr * K + D);
+                           const sycl::half *sc_a = dsc + wr * (K / 32);
+                           const sycl::half *sc_b = sc_a + (D / 32);
+                           const auto *av = reinterpret_cast<const sycl::vec<float, 8> *>(a + (ach * M + m) * D);
+                           const auto *bv = reinterpret_cast<const sycl::vec<float, 8> *>(b + (ctrl * M + m) * D);
+                           float dot_a = 0.f, dot_b = 0.f;
+                           for (int d = lane; d < D / 8; d += DN_WG) {
+                               sycl::vec<float, 8> pa = w_a[d].template convert<float>() * av[d];
+                               sycl::vec<float, 8> pb = w_b[d].template convert<float>() * bv[d];
+                               dot_a += ((pa[0] + pa[1]) + (pa[2] + pa[3]) + (pa[4] + pa[5]) + (pa[6] + pa[7])) *
+                                        float(sc_a[d >> 2]);
+                               dot_b += ((pb[0] + pb[1]) + (pb[2] + pb[3]) + (pb[4] + pb[5]) + (pb[6] + pb[7])) *
+                                        float(sc_b[d >> 2]);
+                           }
+                           auto sg = it.get_sub_group();
+                           int sg_id = lane >> 4, sg_lane = lane & 15;
+                           float sa = sycl::reduce_over_group(sg, dot_a, sycl::plus<float>());
+                           float sb = sycl::reduce_over_group(sg, dot_b, sycl::plus<float>());
+                           if (sg_lane == 0) {
+                               red[sg_id * 2] = sa;
+                               red[sg_id * 2 + 1] = sb;
+                           }
+                           sycl::group_barrier(it.get_group());
+                           if (lane == 0) {
+                               int row_idx = ch * M + m;
+                               float ta = red[0] + red[2] + red[4] + red[6];
+                               float tb = red[1] + red[3] + red[5] + red[7];
+                               z[row_idx * R + r] = ta * invp[row_idx * 2] + tb * invp[row_idx * 2 + 1];
+                           }
+                       });
     });
-    q.parallel_for(sycl::nd_range<1>(C * M * R * WG, WG), [=](sycl::nd_item<1> it) {
-        int g = it.get_group(0), lane = it.get_local_id(0), zrow = g / R, wr = (first + zrow / M) * R + g % R;
-        float sum = 0.f;
-        const auto *weights = reinterpret_cast<const sycl::vec<int8_t, 8> *>(dq + wr * K);
-        const auto *act = reinterpret_cast<const sycl::vec<float, 8> *>(inp + zrow * K);
-        for (int d = lane; d < K / 8; d += WG) {
-            sycl::vec<float, 8> prod = weights[d].template convert<float>() * act[d];
-            float t = 0.f;
-            for (int j = 0; j < 8; ++j)
-                t += prod[j];
-            sum += t * float(dsc[wr * (K / 32) + d / 4]);
-        }
-        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-        if (lane == 0)
-            z[g] = sum;
-    });
-    q.parallel_for(sycl::nd_range<1>(C * M * D, 128), [=](sycl::nd_item<1> it) {
-        const int i = it.get_global_id(0), dr = i / D, ch = dr / M, row = dr % M, d = i % D,
-                  ctrl = first + ch;
-        float gf[2] = {0.f, 0.f};
-        for (int component = 0; component < 2; ++component) {
-            const int bank = ctrl * 2 + component;
-            for (int half = 0; half < 2; ++half) {
-                float dot = 0;
+    // 3) Up projection + tanh mix + partial sum-of-squares, M consecutive per (ch, db) for L2 locality.
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> z_slm(sycl::range<1>(R), h);
+        sycl::local_accessor<float, 1> red(sycl::range<1>(4), h);
+        h.parallel_for(sycl::nd_range<1>(C * D_BLOCKS * M * UP_WG, UP_WG),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                           int wg = it.get_group(0), m = wg % M, cd = wg / M, ch = cd / D_BLOCKS,
+                               db = cd % D_BLOCKS;
+                           int lane = it.get_local_id(0), d = db * UP_WG + lane, ctrl = first + ch;
+                           int ach = (N == 1) ? 0 : ch, row_idx = ch * M + m;
+                           z_slm[lane] = z[row_idx * R + lane];
+                           sycl::group_barrier(it.get_group());
+                           float gf[2] = {0.f, 0.f};
 #pragma unroll
-                for (int j = 0; j < 32; ++j)
-                    dot += float(uq[(bank * R + half * 32 + j) * D + d]) * z[dr * R + half * 32 + j];
-                gf[component] += dot * float(usc[(bank * 2 + half) * D + d]);
-            }
-        }
-        mix[i] = (1.f - sycl::tanh(gf[1])) * a[((N == 1 ? 0 : ch) * M + row) * D + d] +
-                 sycl::tanh(gf[0]) * b[(ctrl * M + row) * D + d];
+                           for (int comp = 0; comp < 2; ++comp) {
+                               int bank = ctrl * 2 + comp;
+#pragma unroll
+                               for (int half = 0; half < 2; ++half) {
+                                   float sc = float(usc[(bank * 2 + half) * D + d]);
+                                   float dot = 0.f;
+                                   int base_r = (bank * R + half * 32) * D + d;
+                                   int zoff = half * 32;
+#pragma unroll 8
+                                   for (int j = 0; j < 32; ++j)
+                                       dot += float(uq[base_r + j * D]) * z_slm[zoff + j];
+                                   gf[comp] += dot * sc;
+                               }
+                           }
+                           float mv = (1.f - sycl::tanh(gf[1])) * a[(ach * M + m) * D + d] +
+                                      sycl::tanh(gf[0]) * b[(ctrl * M + m) * D + d];
+                           mix[row_idx * D + d] = mv;
+                           auto sg = it.get_sub_group();
+                           int sg_id = lane >> 4, sg_lane = lane & 15;
+                           float s = sycl::reduce_over_group(sg, mv * mv, sycl::plus<float>());
+                           if (sg_lane == 0)
+                               red[sg_id] = s;
+                           sycl::group_barrier(it.get_group());
+                           if (lane == 0)
+                               ssp[row_idx * D_BLOCKS + db] = red[0] + red[1] + red[2] + red[3];
+                       });
     });
-    q.parallel_for(sycl::nd_range<1>(C * M * lanes, lanes), [=](sycl::nd_item<1> it) {
-        int g = it.get_group(0), lane = it.get_local_id(0), nw = NW == 1 ? 0 : g / M;
-        float sum = 0;
-        for (int d = lane; d < D; d += lanes)
-            sum += mix[g * D + d] * mix[g * D + d];
-        float inv =
-            sycl::rsqrt(sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>()) / D + 1e-6f);
-        for (int d = lane; d < D; d += lanes)
-            out[g * D + d] = mix[g * D + d] * inv * w[nw * D + d];
-    });
+    // 4) Single-pass vectorized RMS scale using partial sums from step 3.
+    q.parallel_for(sycl::nd_range<1>(C * M * 144, 144),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                       int g = it.get_group(0), lane = it.get_local_id(0), nw = NW == 1 ? 0 : g / M;
+                       float ss = lane < D_BLOCKS ? ssp[g * D_BLOCKS + lane] : 0.f;
+                       float inv = sycl::rsqrt(
+                           sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>()) / D + 1e-6f);
+                       const auto *mv4 = reinterpret_cast<const sycl::vec<float, 4> *>(mix + g * D);
+                       const auto *w4 = reinterpret_cast<const sycl::vec<float, 4> *>(w + nw * D);
+                       auto *o4 = reinterpret_cast<sycl::vec<float, 4> *>(out + g * D);
+#pragma unroll
+                       for (int i = 0; i < 4; ++i) {
+                           int idx = lane + i * 144;
+                           o4[idx] = mv4[idx] * (inv * w4[idx]);
+                       }
+                   });
     return output;
 }
 at::Tensor route_projection(const at::Tensor &x, const at::Tensor &weight) {
@@ -285,68 +349,91 @@ at::Tensor depth_mix(const at::Tensor &bank, const at::Tensor &indices, const at
                 queries.scalar_type() == at::kFloat && queries.size(1) == D);
     TORCH_CHECK(!norm || (norm->device() == current.device() && norm->is_contiguous() &&
                           norm->scalar_type() == at::kFloat && norm->sizes() == at::IntArrayRef({Q, D})));
-    auto stats = at::empty({M, Q + 1, tiles, count}, current.options()),
-         weights = at::empty({Q, M, count}, current.options());
     auto output = at::empty({Q, M, D}, current.options());
     const float *buf = bank.data_ptr<float>(), *cur = current.data_ptr<float>(),
                 *qq = queries.data_ptr<float>();
     const float *scale = norm ? norm->data_ptr<float>() : nullptr;
     const int *idx = indices.data_ptr<int>();
-    float *partials = stats.data_ptr<float>(), *prob = weights.data_ptr<float>(),
-          *result = output.data_ptr<float>();
+    float *result = output.data_ptr<float>();
     auto &queue = c10::xpu::getCurrentXPUStream(current.device().index()).queue();
-    queue.parallel_for(sycl::range<1>(M * count * tiles), [=](sycl::id<1> item) SYCL_ESIMD_KERNEL {
+    // Single-launch fused ESIMD kernel: eliminates 2 extra launches + stats/weights DRAM round-trips
+    // and reads each bank state once across all Q queries.
+    queue.parallel_for(sycl::nd_range<1>(M * tiles, tiles), [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
         using namespace sycl::ext::intel::esimd;
-        int i = item[0], tile = i % tiles, s = (i / tiles) % count, m = i / (tiles * count);
-        const float *source = s == count - 1 ? cur : buf + idx[s] * M * D;
-        auto v = block_load<float, block>(source + m * D + tile * block);
-        int base = (m * (Q + 1) * tiles + tile) * count + s;
-        partials[base] = reduce<float>(v * v, std::plus<>());
-        for (int q = 0; q < Q; ++q) {
-            auto w = block_load<float, block>(qq + q * D + tile * block);
-            partials[base + (q + 1) * tiles * count] = reduce<float>(v * w, std::plus<>());
-        }
-    });
-    queue.parallel_for(sycl::nd_range<1>(Q * M * 16, 16),
-                       [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                           int g = item.get_group(0), m = g % M, q = g / M, s = item.get_local_id(0);
-                           float similarity = 0.f, sum = 0.f;
-                           if (s < count) {
-                               int base = m * (Q + 1) * tiles * count + s;
-                               for (int t = 0; t < tiles; ++t) {
-                                   sum += partials[base + t * count];
-                                   similarity += partials[base + ((q + 1) * tiles + t) * count];
-                               }
-                           }
-                           float inv = sycl::rsqrt(sum / D + 1e-6f);
-                           float logit = s < count ? similarity * inv : -1e30f;
-                           auto sg = item.get_sub_group();
-                           float largest = sycl::reduce_over_group(sg, logit, sycl::maximum<float>());
-                           float p = s < count ? sycl::exp(logit - largest) : 0.f;
-                           float den = sycl::reduce_over_group(sg, p, sycl::plus<float>());
-                           if (s < count)
-                               prob[g * count + s] = p / den * inv;
-                       });
-    queue.parallel_for(sycl::nd_range<1>(Q * M * tiles, tiles), [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
-        using namespace sycl::ext::intel::esimd;
-        slm_init<32 * sizeof(float)>();
-        int g = item.get_group(0), q = g / M, m = g % M, tile = item.get_local_id(0);
-        simd<float, block> out = 0.f;
+        // SLM: [5][16][32] partials + [4][16] probs + [32] norm scratch = 10,624 bytes
+        constexpr uint32_t OFF_PROB = 5 * 16 * 32 * 4;
+        constexpr uint32_t OFF_NORM = OFF_PROB + 4 * 16 * 4;
+        slm_init<OFF_NORM + 32 * 4>();
+        int m = item.get_group(0), tile = item.get_local_id(0);
+        simd<float, block> qv0 = block_load<float, block>(qq + tile * block);
+        simd<float, block> qv1 = Q > 1 ? block_load<float, block>(qq + D + tile * block) : simd<float, block>(0.f);
+        simd<float, block> qv2 = Q > 2 ? block_load<float, block>(qq + 2 * D + tile * block) : simd<float, block>(0.f);
+        simd<float, block> qv3 = Q > 3 ? block_load<float, block>(qq + 3 * D + tile * block) : simd<float, block>(0.f);
         for (int s = 0; s < count; ++s) {
-            auto src = s == count - 1 ? cur : buf + idx[s] * M * D;
+            const float *src = s == count - 1 ? cur : buf + idx[s] * M * D;
             auto v = block_load<float, block>(src + m * D + tile * block);
-            out += v * prob[g * count + s];
+            slm_block_store<float, 1>((s * 32 + tile) * 4, simd<float, 1>(reduce<float>(v * v, std::plus<>())));
+            slm_block_store<float, 1>(((1 * 16 + s) * 32 + tile) * 4,
+                                      simd<float, 1>(reduce<float>(v * qv0, std::plus<>())));
+            if (Q > 1)
+                slm_block_store<float, 1>(((2 * 16 + s) * 32 + tile) * 4,
+                                          simd<float, 1>(reduce<float>(v * qv1, std::plus<>())));
+            if (Q > 2)
+                slm_block_store<float, 1>(((3 * 16 + s) * 32 + tile) * 4,
+                                          simd<float, 1>(reduce<float>(v * qv2, std::plus<>())));
+            if (Q > 3)
+                slm_block_store<float, 1>(((4 * 16 + s) * 32 + tile) * 4,
+                                          simd<float, 1>(reduce<float>(v * qv3, std::plus<>())));
         }
-        if (scale) {
-            slm_block_store<float, 1>(tile * 4, simd<float, 1>(reduce<float>(out * out, std::plus<>())));
-            barrier();
-            auto sums = slm_block_load<float, 32>(0);
-            sums.template select<14, 1>(18) = 0.f;
-            float inv = rsqrt(simd<float, 1>(reduce<float>(sums, std::plus<>()) / D + 1e-6f))[0];
-            out *= inv;
-            out *= block_load<float, block>(scale + q * D + tile * block);
+        barrier();
+        if (tile < Q) {
+            int q = tile;
+            simd<float, 16> logits = -1e30f;
+            simd<float, 16> invs = 0.f;
+            for (int s = 0; s < count; ++s) {
+                auto ss = slm_block_load<float, 32>((s * 32) * 4);
+                ss.template select<14, 1>(18) = 0.f;
+                auto dd = slm_block_load<float, 32>(((q + 1) * 16 + s) * 32 * 4);
+                dd.template select<14, 1>(18) = 0.f;
+                float inv = rsqrt(simd<float, 1>(reduce<float>(ss, std::plus<>()) / D + 1e-6f))[0];
+                invs[s] = inv;
+                logits[s] = reduce<float>(dd, std::plus<>()) * inv;
+            }
+            float largest = hmax<float>(logits);
+            simd<float, 16> p = exp(logits - largest);
+            for (int s = count; s < 16; ++s)
+                p[s] = 0.f;
+            float den = reduce<float>(p, std::plus<>());
+            slm_block_store<float, 16>(OFF_PROB + q * 16 * 4, (p / den) * invs);
         }
-        block_store<float, block>(result + g * D + tile * block, out);
+        barrier();
+        simd<float, 16> p0 = slm_block_load<float, 16>(OFF_PROB);
+        simd<float, 16> p1 = Q > 1 ? slm_block_load<float, 16>(OFF_PROB + 16 * 4) : simd<float, 16>(0.f);
+        simd<float, 16> p2 = Q > 2 ? slm_block_load<float, 16>(OFF_PROB + 32 * 4) : simd<float, 16>(0.f);
+        simd<float, 16> p3 = Q > 3 ? slm_block_load<float, 16>(OFF_PROB + 48 * 4) : simd<float, 16>(0.f);
+        simd<float, block> o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+        for (int s = 0; s < count; ++s) {
+            const float *src = s == count - 1 ? cur : buf + idx[s] * M * D;
+            auto v = block_load<float, block>(src + m * D + tile * block);
+            o0 += v * float(p0[s]);
+            if (Q > 1) o1 += v * float(p1[s]);
+            if (Q > 2) o2 += v * float(p2[s]);
+            if (Q > 3) o3 += v * float(p3[s]);
+        }
+        for (int q = 0; q < Q; ++q) {
+            simd<float, block> out = q == 0 ? o0 : q == 1 ? o1 : q == 2 ? o2 : o3;
+            if (scale) {
+                slm_block_store<float, 1>(OFF_NORM + tile * 4, simd<float, 1>(reduce<float>(out * out, std::plus<>())));
+                barrier();
+                auto sums = slm_block_load<float, 32>(OFF_NORM);
+                sums.template select<14, 1>(18) = 0.f;
+                float inv = rsqrt(simd<float, 1>(reduce<float>(sums, std::plus<>()) / D + 1e-6f))[0];
+                out *= inv;
+                out *= block_load<float, block>(scale + q * D + tile * block);
+                if (q + 1 < Q) barrier();
+            }
+            block_store<float, block>(result + (q * M + m) * D + tile * block, out);
+        }
     });
     return output;
 }
