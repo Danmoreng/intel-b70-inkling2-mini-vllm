@@ -88,6 +88,8 @@ if [[ "$mode" == exl3 ]]; then
         if [[ "$tile_profile" == 32-64-mcg ]]; then
             patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" \
                 < "$PWD/patches/trellis-inkling-exl3-prefill-mcg-regions.patch"
+            patch --silent --batch --fuzz=0 "$output/exl3_moe_single.sycl" \
+                < "$PWD/patches/trellis-inkling-exl3-shared-decode.patch"
             header=xpu/csrc/exl3_esimd.h
             patched_header="$output/exl3_esimd_mcg.h"
             patch --silent --batch --fuzz=0 --output="$patched_header" "$vendor/$header" \

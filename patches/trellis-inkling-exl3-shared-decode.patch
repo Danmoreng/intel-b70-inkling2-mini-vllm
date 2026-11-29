@@ -1,0 +1,67 @@
+--- a/exl3_moe_single.sycl
++++ b/exl3_moe_single.sycl
+@@ -1329,7 +1329,12 @@
+         const int index = it.get_global_id(0);
+         const int token = index / blocks;
+         const int col = (index % blocks) * 128;
+-        auto values = convert<float>(block_load<TIn, 128>(x + (size_t)token * hidden + col));
++        simd<float, 128> values;
++        if constexpr (std::is_same_v<TIn, float>) {
++            values = convert<float>(convert<bf16>(block_load<float, 128>(x + (size_t)token * hidden + col)));
++        } else {
++            values = convert<float>(block_load<TIn, 128>(x + (size_t)token * hidden + col));
++        }
+ #pragma unroll
+         for (int proj = 0; proj < 2; ++proj) {
+             auto scale = convert<float>(block_load<fp16, 128>(scales + proj * hidden + col));
+@@ -1340,10 +1345,12 @@
+     }
+ };
+ 
+-at::Tensor moe_shared_prefill(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor ptrs, at::Tensor scales) {
++template <bool decode>
++static at::Tensor moe_shared_input(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor ptrs, at::Tensor scales) {
+     const int64_t rows = x.size(0), experts = ptrs.numel();
+-    TORCH_CHECK(x.is_xpu() && x.is_contiguous() && x.dim() == 2 && x.size(1) == 2304 && rows >= 2048 &&
+-                rows <= 1048576 && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16));
++    const bool valid_rows = decode ? rows >= 4 && rows <= 8 : rows >= 2048;
++    TORCH_CHECK(x.is_xpu() && x.is_contiguous() && x.dim() == 2 && x.size(1) == 2304 && valid_rows &&
++                rows <= 1048576 && (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16 || x.scalar_type() == at::kFloat));
+     TORCH_CHECK(experts >= 1 && experts <= 1024 && ptrs.dim() == 1 && ptrs.scalar_type() == at::kLong &&
+                 ids.sizes() == at::IntArrayRef({rows, 8}) && ids.scalar_type() == at::kInt &&
+                 weights.sizes() == ids.sizes() && weights.scalar_type() == at::kFloat &&
+@@ -1364,10 +1371,23 @@
+     };
+     if (x.scalar_type() == at::kHalf)
+         prepare(fp16{});
++    else if (x.scalar_type() == at::kFloat)
++        prepare(float{});
+     else
+         prepare(bf16{});
+-    auto out = at::empty_like(x);
+-    return moe_prefill<4, false, 64, true>(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
++    auto out = at::empty(x.sizes(), x.options().dtype(x.scalar_type() == at::kHalf ? at::kHalf : at::kBFloat16));
++    if constexpr (decode)
++        return moe_prefill<4, true, 8, true>(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
++    else
++        return moe_prefill<4, false, 64, true>(x, ids, weights, ptrs, Geom{2304, 1152, 4}, experts, out, inputs);
++}
++
++at::Tensor moe_shared_prefill(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor ptrs, at::Tensor scales) {
++    return moe_shared_input<false>(x, ids, weights, ptrs, scales);
++}
++
++at::Tensor moe_shared_decode(at::Tensor x, at::Tensor ids, at::Tensor weights, at::Tensor ptrs, at::Tensor scales) {
++    return moe_shared_input<true>(x, ids, weights, ptrs, scales);
+ }
+ 
+ // Same, with the device expert cache for layer `layer` (see launch_ensure). Prefill sizes (M >= prefill_min_m) skip the
+@@ -1728,6 +1748,8 @@
+ TORCH_LIBRARY(exl3xpu_moe, m) {
+     m.def("moe_shared_prefill(Tensor x, Tensor ids, Tensor weights, Tensor ptrs, Tensor scales) -> Tensor");
+     m.impl("moe_shared_prefill", torch::kXPU, &moe::moe_shared_prefill);
++    m.def("moe_shared_decode(Tensor x, Tensor ids, Tensor weights, Tensor ptrs, Tensor scales) -> Tensor");
++    m.impl("moe_shared_decode", torch::kXPU, &moe::moe_shared_decode);
+     m.def("moe_forward(Tensor x, Tensor topk_ids, Tensor topk_w, Tensor ptrs, int I, int K, int n_experts) -> Tensor");
+     m.impl("moe_forward", torch::kXPU, &moe::moe_forward);
+     m.def("moe_forward_cached(Tensor x, Tensor topk_ids, Tensor topk_w, Tensor(a!) ptrs_all, int layer, Tensor(b!) slot_of, "

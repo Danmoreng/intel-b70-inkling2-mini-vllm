@@ -24,10 +24,15 @@ def read_experts(shard, layer, expert_ids):
 class InklingEXL3Experts:
     def __init__(self, checkpoint, layer, device, num_experts=128):
         self.num_experts = num_experts
-        self.kernel = ops().moe_forward
+        native = ops()
+        self.kernel = native.moe_forward
         self.shared_kernel = None
+        self.shared_decode = None
         if os.environ.get("INKLING2_EXL3_SHARED_INPUT", "1") == "1":
-            self.shared_kernel = getattr(ops(), "moe_shared_prefill", None)
+            self.shared_kernel = getattr(native, "moe_shared_prefill", None)
+            if (os.environ.get("INKLING2_EXL3_SMALL_DPAS") == "1"
+                    and os.environ.get("INKLING2_EXL3_SHARED_DECODE", "1") == "1"):
+                self.shared_decode = getattr(native, "moe_shared_decode", None)
         self.shared_scales = None
         blob_size = ops().blob_bytes(2304, 1152, 4)
         self.arena = torch.empty((num_experts, blob_size), dtype=torch.uint8, device=device)
@@ -47,7 +52,12 @@ class InklingEXL3Experts:
             self.shared_scales = self.shared_scales.to(device)
 
     def __call__(self, hidden, indices, routing):
-        inputs = hidden.to(torch.bfloat16).contiguous(), indices.int().contiguous(), routing.float().contiguous()
-        if self.shared_scales is not None and hidden.shape[0] >= 2048 and indices.shape[1] == 8:
-            return self.shared_kernel(*inputs, self.pointers, self.shared_scales)
-        return self.kernel(*inputs, self.pointers, 1152, 4, self.num_experts)
+        idx = indices.int().contiguous()
+        wts = routing.float().contiguous()
+        if self.shared_scales is not None and indices.shape[1] == 8:
+            rows = hidden.shape[0]
+            if self.shared_decode is not None and 4 <= rows <= 8:
+                return self.shared_decode(hidden.contiguous(), idx, wts, self.pointers, self.shared_scales)
+            if self.shared_kernel is not None and rows >= 2048:
+                return self.shared_kernel(hidden.contiguous(), idx, wts, self.pointers, self.shared_scales)
+        return self.kernel(hidden.to(torch.bfloat16).contiguous(), idx, wts, self.pointers, 1152, 4, self.num_experts)
