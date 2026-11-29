@@ -34,11 +34,8 @@ def _controller_output(A, B, GF, W, Out, sa, sb, D: tl.constexpr, BD: tl.constex
     tl.store(Out + row * D + d, y * inv * norm, live)
 
 
-def controller(cur, msg, norm, down, up):
+def _apply_controller(cur, msg, norm, down, up, joined, block):
     rows, width = cur.shape
-    block = triton.next_power_of_2(width)
-    joined = torch.empty((rows, 2 * width), dtype=torch.bfloat16, device=cur.device)
-    _controller_input[(rows, 2)](cur, msg, joined, cur.stride(0), msg.stride(0), width, block, num_warps=16)
     hidden = torch.nn.functional.linear(joined, down)
     gate = torch.nn.functional.linear(hidden, up)
     out = torch.empty((rows, width), device=cur.device, dtype=torch.float32)
@@ -56,6 +53,51 @@ def controller(cur, msg, norm, down, up):
         enable_fp_fusion=False,
     )
     return out
+
+
+def controller(cur, msg, norm, down, up):
+    rows, width = cur.shape
+    block = triton.next_power_of_2(width)
+    joined = torch.empty((rows, 2 * width), dtype=torch.bfloat16, device=cur.device)
+    _controller_input[(rows, 2)](cur, msg, joined, cur.stride(0), msg.stride(0), width, block, num_warps=16)
+    return _apply_controller(cur, msg, norm, down, up, joined, block)
+
+
+@triton.jit
+def _shared_input(Cur, Attn, Key, Val, Out, sc, sa, sk, sv, R: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
+    row = tl.program_id(0)
+    side = tl.program_id(1)
+    d = tl.arange(0, BD)
+    if side == 0:
+        x = tl.load(Cur + row * sc + d, d < D, 0)
+    elif side == 1:
+        x = tl.load(Attn + row * sa + d, d < D, 0)
+    elif side == 2:
+        x = tl.load(Key + row * sk + d, d < D, 0)
+    else:
+        x = tl.load(Val + row * sv + d, d < D, 0)
+    inv = tl.rsqrt(tl.sum(x * x, 0) / D + 1e-6)
+    normalized = x * inv
+    if side == 0:
+        for idx in tl.static_range(3):
+            tl.store(Out + (idx * R + row) * 2 * D + d, normalized, d < D)
+    else:
+        tl.store(Out + ((side - 1) * R + row) * 2 * D + D + d, normalized, d < D)
+
+
+def shared_controllers(cur, messages, norm, projections):
+    """Use the same normalized current state in all three local controllers."""
+    rows, width = cur.shape
+    block = triton.next_power_of_2(width)
+    joined = torch.empty((3, rows, 2 * width), dtype=torch.bfloat16, device=cur.device)
+    _shared_input[(rows, 4)](
+        cur, *messages, joined, cur.stride(0), *(msg.stride(0) for msg in messages),
+        rows, width, block, num_warps=16,
+    )
+    return [
+        _apply_controller(cur, msg, norm, down, up, inputs, block)
+        for msg, (down, up), inputs in zip(messages, projections, joined.unbind())
+    ]
 
 
 @triton.jit

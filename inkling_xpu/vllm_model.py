@@ -49,6 +49,7 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
         raw = json.loads((checkpoint / "config.json").read_text())
         super().__init__(SimpleNamespace(inkling_text=raw["text_config"], inkling_vision=raw["vision_config"] if self.enable_vision else None), external_slots=slots)
         self.prefill_controller = os.environ.get("INKLING2_PREFILL_CONTROLLER", "0") == "1"
+        self.share_prefill_controllers = os.environ.get("INKLING2_PREFILL_CONTROLLER_SHARED", "0") == "1"
         self.prefill_bank = os.environ.get("INKLING2_PREFILL_BANK", "0") == "1"
         self.prefill_dense_bf16 = os.environ.get("INKLING2_PREFILL_DENSE_BF16", "0") == "1"
         self.prefill_prep = os.environ.get("INKLING2_PREFILL_PREP", "0") == "1"
@@ -219,6 +220,19 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
                 from .prefill_controller import controller
                 return controller(cur, msg, weight, down.w, up.w)
         return super()._control_norm(il, module, cur, msg, weight)
+
+    def _attention_controllers(self, il, mixed, msgs, norm, is_local):
+        if (self.share_prefill_controllers and self.prefill_controller and not self._static
+                and is_local and mixed.shape[1] >= 2048):
+            projections = [
+                (self.lin[f"layers.{il}.controllers.{module}.down_weight"], self.fused[il, "gf" + module][0])
+                for module in ("attn", "k", "v")
+            ]
+            if all(down.w8a8 is None and up.w8a8 is None for down, up in projections):
+                from .prefill_controller import shared_controllers
+
+                return shared_controllers(mixed[0], msgs[:3], norm[0], [(d.w, u.w) for d, u in projections])
+        return super()._attention_controllers(il, mixed, msgs, norm, is_local)
 
     def _conv(self, vi, name, x, weight, dynamic, reqs, pos):
         if self.batch_layout is not None:

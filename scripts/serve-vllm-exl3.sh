@@ -119,7 +119,8 @@ check_vendor_patch() {
 }
 check_vendor_patch xpu/exl3xpu/inkling2/sgl_model.py trellis-inkling-external-runner.patch \
     9227ddc921e5dad0c598fb712d029534fb3ca6732cf0a98f38a38bcc8e5e2896 9188158ae9c55e91d9d17440fd5969bc5f6dade764cd5a4a1f0036426c3a5588 e30e35e03f57f17cffcc585f14ccab74839952db47c8effaea4d86d5fb6bfa70 \
-    247ae4654c103fc199ca725c0c71b5ae91142625a03029fb30da30ed603d2f80
+    247ae4654c103fc199ca725c0c71b5ae91142625a03029fb30da30ed603d2f80 \
+    7c2206ba1ba902ca4696c34b8be4df737251ff1e21cdde851633fce35118c227
 check_vendor_patch xpu/exl3xpu/inkling2/dense.py trellis-inkling-dense-w8a8-prefill.patch
 check_vendor_patch xpu/exl3xpu/inkling2/vendor/inkling2_vision.py trellis-inkling-vision-qkv.patch
 
@@ -292,6 +293,7 @@ timeout --kill-after=12s "${seconds}s" docker run --rm --init --name "$name" \
     --env "INKLING2_PREFILL_PREP=${INKLING2_PREFILL_PREP:-0}" \
     --env "INKLING2_PREFILL_DENSE_BF16=${INKLING2_PREFILL_DENSE_BF16:-0}" \
     --env "INKLING2_PREFILL_CONTROLLER=${INKLING2_PREFILL_CONTROLLER:-0}" \
+    --env "INKLING2_PREFILL_CONTROLLER_SHARED=${INKLING2_PREFILL_CONTROLLER_SHARED:-0}" \
     --env "INKLING2_PREFILL_BANK=${INKLING2_PREFILL_BANK:-0}" \
     --env "INKLING2_PREFILL_DEPTH=${INKLING2_PREFILL_DEPTH:-0}" \
     --env "INKLING2_PREFILL_TIGHT_PREFIX=${INKLING2_PREFILL_TIGHT_PREFIX:-0}" \
