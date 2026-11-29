@@ -76,6 +76,10 @@ class InklingDraft:
             os.environ.get("INKLING2_NATIVE_MARKOV", "1") == "1"
             and hasattr(torch.ops.inkling2_xpu, "dspark_markov_propose")
         )
+        self.native_topk = (
+            os.environ.get("INKLING2_NATIVE_TOPK", "1") == "1"
+            and hasattr(torch.ops.inkling2_xpu, "dspark_topk256")
+        )
         self.adaptive_threshold = float(os.environ.get("INKLING2_ADAPTIVE_THRESHOLD", "0.75"))
         self.greedy_conf_temp = float(os.environ.get("INKLING2_GREEDY_CONF_TEMP", "0.01"))
         self.prefill_mix_taps = os.environ.get("INKLING2_DRAFT_PREFILL_TAPS", "0") == "1"
@@ -432,7 +436,10 @@ class InklingDraft:
                            self.w["markov_head.rnn_proj.bias"].float()).view(batch_size, steps, -1)
         base = base.view(batch_size, steps, -1)
         if self.shortlist:
-            base, indices = base.topk(self.shortlist, dim=-1)
+            if self.native_topk and self.shortlist <= 256:
+                base, indices = torch.ops.inkling2_xpu.dspark_topk256(base.contiguous(), self.shortlist)
+            else:
+                base, indices = base.topk(self.shortlist, dim=-1)
             if projection is not None:
                 indices = projection.ids[indices]
             if (
