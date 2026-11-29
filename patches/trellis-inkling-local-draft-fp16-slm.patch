@@ -1,0 +1,191 @@
+--- a/inkling2_ops.sycl
++++ b/inkling2_ops.sycl
+@@ -799,7 +799,7 @@
+ }
+ 
+ template <int M, bool Local = false, bool Draft = false, bool Batched = false, bool FP8View = false,
+-          bool SlmShare = false>
++          bool SlmShare = false, bool DraftFP16 = false>
+ struct PagedXmx {
+     const fp16 *q;
+     const uint8_t *k, *v;
+@@ -881,23 +881,36 @@
+                                   size_t(hk) * page_size * 256 + (index % page_size) / 16 * 4096;
+             }
+             simd<float, 128> score = 0;
+-            if constexpr (SlmShare && !Local) {
++            if constexpr (SlmShare) {
+                 for (int c = tile; c < 8; c += tiles) {
+-                    simd<uint32_t, 64> k4 = xesimd::lsc_load_2d<uint32_t, 4, 16, 1, true, false,
+-                                                                xesimd::cache_hint::cached,
+-                                                                xesimd::cache_hint::cached>(
+-                        reinterpret_cast<const uint32_t *>(k + base), 127, 15, token_stride - 1, c * 4, 0);
+                     simd<uint32_t, 128> k2;
++                    if constexpr (Local || DraftFP16) {
++                        auto kt = xesimd::lsc_load_2d<uint32_t, 8, 16, 1, true, false,
++                                                      xesimd::cache_hint::cached, xesimd::cache_hint::cached>(
++                            reinterpret_cast<const uint32_t *>(k + 2 * base), 255, 15, 2 * token_stride - 1, c * 8, 0);
++                        if constexpr (DraftFP16) {
++                            k2 = kt;
++                        } else {
++                            simd<uint32_t, 256> bits = convert<uint32_t>(kt.template bit_cast_view<uint16_t>().read()) << 16;
++                            simd<fp16, 256> vals = convert<fp16>(bits.template bit_cast_view<float>().read());
++                            k2 = vals.template bit_cast_view<uint32_t>().read();
++                        }
++                    } else {
++                        simd<uint32_t, 64> k4 = xesimd::lsc_load_2d<uint32_t, 4, 16, 1, true, false,
++                                                                    xesimd::cache_hint::cached,
++                                                                    xesimd::cache_hint::cached>(
++                            reinterpret_cast<const uint32_t *>(k + base), 127, 15, token_stride - 1, c * 4, 0);
+ #pragma unroll
+-                    for (int d = 0; d < 4; ++d) {
+-                        simd<uint32_t, 16> four = k4.template select<16, 1>(d * 16);
+-                        auto halves = four.template bit_cast_view<uint16_t>();
+-                        simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
+-                        simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
+-                        auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
+-                        k2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
+-                        auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
+-                        k2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                        for (int d = 0; d < 4; ++d) {
++                            simd<uint32_t, 16> four = k4.template select<16, 1>(d * 16);
++                            auto halves = four.template bit_cast_view<uint16_t>();
++                            simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
++                            simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
++                            auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
++                            k2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
++                            auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
++                            k2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                        }
+                     }
+                     slm_block_store<uint32_t, 64>(c * 512, k2.template select<64, 1>(0));
+                     slm_block_store<uint32_t, 64>(c * 512 + 256, k2.template select<64, 1>(64));
+@@ -995,24 +1008,37 @@
+                 m[row] = mx;
+             }
+             auto rescale = alpha.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+-            if constexpr (SlmShare && !Local) {
++            if constexpr (SlmShare) {
+                 for (int c = tile; c < 8; c += tiles) {
+-                    simd<uint8_t, 256> v4 = xesimd::lsc_load_2d<uint8_t, 16, 16, 1, false, true,
+-                                                                xesimd::cache_hint::cached,
+-                                                                xesimd::cache_hint::cached>(
+-                        v + base, 127, 15, token_stride - 1, c * 16, 0);
+                     simd<uint32_t, 128> v2;
+-#pragma unroll
+-                    for (int d = 0; d < 4; ++d) {
+-                        simd<uint32_t, 16> four =
+-                            v4.template bit_cast_view<uint32_t>().template select<16, 1>(16 * d);
+-                        auto halves = four.template bit_cast_view<uint16_t>();
+-                        simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
+-                        simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
+-                        auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
+-                        v2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
+-                        auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
+-                        v2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                    if constexpr (Local || DraftFP16) {
++                        auto vt = xesimd::lsc_load_2d<uint16_t, 16, 16, 1, false, true,
++                                                      xesimd::cache_hint::cached, xesimd::cache_hint::cached>(
++                            reinterpret_cast<const uint16_t *>(v + 2 * base), 255, 15, 2 * token_stride - 1, c * 16, 0);
++                        if constexpr (DraftFP16) {
++                            v2 = vt.template bit_cast_view<uint32_t>().read();
++                        } else {
++                            simd<uint32_t, 256> bits = convert<uint32_t>(vt) << 16;
++                            simd<fp16, 256> vals = convert<fp16>(bits.template bit_cast_view<float>().read());
++                            v2 = vals.template bit_cast_view<uint32_t>().read();
++                        }
++                    } else {
++                        simd<uint8_t, 256> v4 = xesimd::lsc_load_2d<uint8_t, 16, 16, 1, false, true,
++                                                                    xesimd::cache_hint::cached,
++                                                                    xesimd::cache_hint::cached>(
++                            v + base, 127, 15, token_stride - 1, c * 16, 0);
++#pragma unroll
++                        for (int d = 0; d < 4; ++d) {
++                            simd<uint32_t, 16> four =
++                                v4.template bit_cast_view<uint32_t>().template select<16, 1>(16 * d);
++                            auto halves = four.template bit_cast_view<uint16_t>();
++                            simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
++                            simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
++                            auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
++                            v2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
++                            auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
++                            v2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                        }
+                     }
+                     slm_block_store<uint32_t, 64>(4096 + c * 512, v2.template select<64, 1>(0));
+                     slm_block_store<uint32_t, 64>(4096 + c * 512 + 256, v2.template select<64, 1>(64));
+@@ -1421,6 +1447,43 @@
+     }
+ }
+ 
++void draft_global_xmx_fp16(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor start, at::Tensor out,
++                           at::Tensor lse) {
++    const int splits = out.size(0), rows = q.size(0);
++    TORCH_CHECK(q.is_xpu() && q.scalar_type() == at::kHalf && q.dim() == 3 && rows == 8 &&
++                q.size(1) == 24 && q.size(2) == 128);
++    for (const auto &t : {q, k, v, start, out, lse})
++        TORCH_CHECK(t.is_contiguous() && t.device() == q.device());
++    TORCH_CHECK(k.scalar_type() == at::kHalf && v.scalar_type() == at::kHalf &&
++                k.sizes() == v.sizes() && k.dim() == 3 && k.size(0) % 16 == 0 && k.size(1) == 8 &&
++                k.size(2) == 128);
++    TORCH_CHECK(start.scalar_type() == at::kInt && start.numel() == 1 && splits >= 1 &&
++                out.scalar_type() == at::kFloat && lse.scalar_type() == at::kFloat &&
++                out.sizes() == at::IntArrayRef({splits, rows, 24, 128}) &&
++                lse.sizes() == at::IntArrayRef({splits, rows, 24}));
++    fa::PagedXmx<8, false, true, false, false, true, true> kern{
++        reinterpret_cast<const sycl::half *>(q.data_ptr()),
++        reinterpret_cast<const uint8_t *>(k.data_ptr()),
++        reinterpret_cast<const uint8_t *>(v.data_ptr()),
++        nullptr,
++        nullptr,
++        start.data_ptr<int>(),
++        nullptr,
++        nullptr,
++        out.data_ptr<float>(),
++        lse.data_ptr<float>(),
++        splits,
++        0,
++        0,
++        1024,
++        128,
++        0};
++    constexpr size_t tiles = 3;
++    queue_of(q).submit([&](sycl::handler &h) {
++        h.parallel_for(sycl::nd_range<1>(size_t(splits) * 8 * tiles, tiles), kern);
++    });
++}
++
+ void local_xmx(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor pages, at::Tensor length,
+                at::Tensor positions, at::Tensor table, at::Tensor sink, at::Tensor out, at::Tensor lse) {
+     const int M = q.size(0), splits = out.size(0);
+@@ -1443,7 +1506,9 @@
+                 lse.numel() == int64_t(splits) * M * 24);
+     auto &queue = queue_of(q);
+     auto launch = [&]<int Rows>() {
+-        fa::PagedXmx<Rows, true> kern{reinterpret_cast<const sycl::half *>(q.data_ptr()),
++        constexpr size_t tiles = (Rows * 3 + 7) / 8;
++        constexpr bool SlmShare = tiles >= 2;
++        fa::PagedXmx<Rows, true, false, false, false, SlmShare> kern{reinterpret_cast<const sycl::half *>(q.data_ptr()),
+                                       reinterpret_cast<const uint8_t *>(k.data_ptr()),
+                                       reinterpret_cast<const uint8_t *>(v.data_ptr()),
+                                       pages.data_ptr<int>(),
+@@ -1459,8 +1524,8 @@
+                                       int(k.stride(0)),
+                                       int(k.stride(1)),
+                                       int(table.size(2))};
+-        const size_t n = splits * 8 * ((Rows * 3 + 7) / 8);
+-        queue.submit([&](sycl::handler &h) { h.parallel_for(sycl::nd_range<1>(n, 1), kern); });
++        const size_t n = splits * 8 * tiles;
++        queue.submit([&](sycl::handler &h) { h.parallel_for(sycl::nd_range<1>(n, SlmShare ? tiles : 1), kern); });
+     };
+     switch (M) {
+     case 1:
+@@ -1495,6 +1560,8 @@
+ TORCH_LIBRARY(inkling2_xpu, m) {
+     m.def("draft_global_xmx(Tensor q, Tensor k, Tensor v, Tensor start, Tensor(a!) out, Tensor(b!) lse) -> ()");
+     m.impl("draft_global_xmx", torch::kXPU, &inkling2::draft_global_xmx);
++    m.def("draft_global_xmx_fp16(Tensor q, Tensor k, Tensor v, Tensor start, Tensor(a!) out, Tensor(b!) lse) -> ()");
++    m.impl("draft_global_xmx_fp16", torch::kXPU, &inkling2::draft_global_xmx_fp16);
+     m.def("batch_xmx(Tensor q, Tensor k, Tensor v, Tensor pages, Tensor lengths, Tensor positions, Tensor table, Tensor sink, Tensor offsets, Tensor slots, Tensor(a!) out, Tensor(b!) lse, bool local, bool packed, int max_rows) -> ()");
+     m.impl("batch_xmx", torch::kXPU, &inkling2::batch_xmx);
+     m.def("local_xmx(Tensor q, Tensor k, Tensor v, Tensor ring_positions, Tensor length, Tensor positions, Tensor table, Tensor sink, Tensor(a!) out, Tensor(b!) lse) -> ()");

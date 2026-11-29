@@ -53,7 +53,14 @@ class InklingDraft:
         self.offsets = torch.arange(self.block, dtype=torch.long, device=device)
         self.split_attention = os.environ.get("INKLING2_DSPARK_BLOCK", "0") == "1"
         self.fp8_global = self.split_attention and os.environ.get("INKLING2_DRAFT_FP8_GLOBAL", "0") == "1"
-        self.share_values = (self.split_attention and not self.fp8_global
+        self.fp16_global_xmx = (
+            self.split_attention
+            and not self.fp8_global
+            and self.block == 8
+            and os.environ.get("INKLING2_DRAFT_FP16_XMX", "1") == "1"
+            and hasattr(torch.ops.inkling2_xpu, "draft_global_xmx_fp16")
+        )
+        self.share_values = (self.split_attention and not self.fp8_global and not self.fp16_global_xmx
                              and os.environ.get("INKLING2_DRAFT_SHARED_VALUES") == "1")
         self.graph_enabled = os.environ.get("INKLING2_DSPARK_GRAPH", "0") == "1"
         if self.graph_enabled and not self.split_attention:
@@ -124,10 +131,12 @@ class InklingDraft:
                 else length
             )
             dtype = torch.float16 if self.split_attention else torch.bfloat16
-            if self.fp8_global and index not in self.local:
+            if index not in self.local and (self.fp8_global or self.fp16_global_xmx):
                 rows = (rows + 15) // 16 * 16
-                dtype = torch.float8_e4m3fn
-            self.kv.append(torch.empty((2, rows, self.groups, self.head), device=device, dtype=dtype))
+                if self.fp8_global:
+                    dtype = torch.float8_e4m3fn
+            alloc = torch.zeros if (self.fp16_global_xmx and index not in self.local) else torch.empty
+            self.kv.append(alloc((2, rows, self.groups, self.head), device=device, dtype=dtype))
         shard = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"][
             "model.llm.unembed.weight"
         ]
@@ -155,7 +164,10 @@ class InklingDraft:
     def fork(self):
         """Share read-only weights. Each request slot owns its KV and recurrent state."""
         other = copy(self)
-        other.kv = [torch.empty_like(cache) for cache in self.kv]
+        other.kv = [
+            torch.zeros_like(cache) if (self.fp16_global_xmx and i not in self.local) else torch.empty_like(cache)
+            for i, cache in enumerate(self.kv)
+        ]
         other.f_ring = torch.empty_like(self.f_ring)
         other.warmed = set()
         other.graph_state = None
@@ -176,7 +188,7 @@ class InklingDraft:
             capacity = ((needed + 512 + 8191) // 8192) * 8192
         pad = self.block if self.split_attention else 0
         rows = min(capacity, self.max_context) + pad
-        if self.fp8_global:
+        if self.fp8_global or self.fp16_global_xmx:
             rows = (rows + 15) // 16 * 16
         resident = self.resident_rows()
         if resident >= needed + pad and (start or resident <= rows * 2):
@@ -196,7 +208,8 @@ class InklingDraft:
         for i, cache in enumerate(self.kv):
             if i in self.local:
                 continue
-            new = torch.empty((2, rows, self.groups, self.head), dtype=cache.dtype, device=self.f_ring.device)
+            alloc = torch.zeros if self.fp16_global_xmx else torch.empty
+            new = alloc((2, rows, self.groups, self.head), dtype=cache.dtype, device=self.f_ring.device)
             if start:
                 # Packed FP8 tiles interleave bytes from sixteen positions.
                 keep = (start + 15) // 16 * 16 if self.fp8_global else start
@@ -298,6 +311,8 @@ class InklingDraft:
         query = q.to(torch.float16).contiguous()
         if self.fp8_global and not capacity:
             torch.ops.inkling2_xpu.draft_global_xmx(query, kv[0], kv[1], start, out, lse)
+        elif self.fp16_global_xmx and not capacity:
+            torch.ops.inkling2_xpu.draft_global_xmx_fp16(query, kv[0], kv[1], start, out, lse)
         elif shared_values and not capacity:
             torch.ops.inkling2_xpu.dspark_attention_shared_values(query, kv[0], kv[1], start, out, lse)
         else:
@@ -309,7 +324,10 @@ class InklingDraft:
     def propose(self, target, anchor, start, steps, upper):
         if steps >= self.block:
             raise ValueError("DSpark needs an anchor and one noise row per proposed token")
-        splits = min(512, max(16, 1 << max(0, (max(upper, 1) - 1).bit_length() - 7)))
+        if self.fp16_global_xmx:
+            splits = 16 if upper < 4096 else (32 if upper <= 98304 else 64)
+        else:
+            splits = min(512, max(16, 1 << max(0, (max(upper, 1) - 1).bit_length() - 7)))
         # Preserve the split layout and enable staging only where the FP16
         # global history is large enough for a measured reduction in latency.
         shared_values = (self.share_values and upper >= 245_760
@@ -642,7 +660,10 @@ class InklingDSparkSpeculator(BaseSpeculator):
         anchor = last_sampled[indices].reshape(-1).long()
         drafts = [self.target.drafts[slots[r]] for r in order]
         upper = max(self.target.draft_lengths[slots[r]] for r in order)
-        splits = min(512, max(16, 1 << max(0, (max(upper, 1) - 1).bit_length() - 7)))
+        if drafts[0].fp16_global_xmx:
+            splits = 16 if upper < 4096 else (32 if upper <= 98304 else 64)
+        else:
+            splits = min(512, max(16, 1 << max(0, (max(upper, 1) - 1).bit_length() - 7)))
         sample = self.joint_sampling
         if sample is not None:
             sample.seed.copy_(seeds[:len(self.samplers)])
