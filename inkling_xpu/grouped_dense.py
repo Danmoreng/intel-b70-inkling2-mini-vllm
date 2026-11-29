@@ -1,4 +1,4 @@
-"""Project the three attention inputs in one native matrix-engine dispatch."""
+"""Project attention inputs and outputs via native ESIMD XMX INT8 DPAS."""
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +36,8 @@ class GroupedQKV:
 
     def project(self, query, key, value):
         _, k, v, n = self.bounds
+        rows = query.shape[0]
+        splits = 4 if rows <= 2 else 1 if self.splits == 2 else self.splits
         return torch.ops.inkling_qkv.dense(
             query.contiguous(),
             key.contiguous(),
@@ -45,6 +47,37 @@ class GroupedQKV:
             n,
             k,
             v,
+            splits,
+            True,
+        )
+
+
+class GroupedLinear:
+    """Single group-32 INT8 projection using ESIMD XMX DPAS for small decode/verify batches."""
+
+    def __init__(self, projection, splits=6):
+        if projection.alpha is not None or projection.K % 32 != 0:
+            raise ValueError("GroupedLinear requires group-32 INT8 projections")
+        self.width = projection.N
+        self.splits = splits
+        n, k = projection.N, projection.K
+        pad = -n % 16
+        q = F.pad(projection.q[0], (0, 0, 0, pad))
+        s = F.pad(projection.s[0], (0, 0, 0, pad))
+        self.weights = q.reshape(-1, 16, k // 32, 8, 4).permute(0, 2, 3, 1, 4).contiguous()
+        self.scales = s.reshape(-1, 16, k // 32).transpose(1, 2).contiguous()
+
+    def __call__(self, x):
+        if x.shape[0] > 8:
+            return torch.cat([self.project(chunk) for chunk in x.split(8)])
+        return self.project(x)
+
+    def project(self, x):
+        return torch.ops.inkling_qkv.single(
+            x.contiguous(),
+            self.weights,
+            self.scales,
+            self.width,
             self.splits,
             True,
         )

@@ -121,7 +121,8 @@ check_vendor_patch xpu/exl3xpu/inkling2/sgl_model.py trellis-inkling-external-ru
     9227ddc921e5dad0c598fb712d029534fb3ca6732cf0a98f38a38bcc8e5e2896 9188158ae9c55e91d9d17440fd5969bc5f6dade764cd5a4a1f0036426c3a5588 e30e35e03f57f17cffcc585f14ccab74839952db47c8effaea4d86d5fb6bfa70 \
     247ae4654c103fc199ca725c0c71b5ae91142625a03029fb30da30ed603d2f80 \
     7c2206ba1ba902ca4696c34b8be4df737251ff1e21cdde851633fce35118c227 \
-    60cc5597905caf699222fcb4856550a27174124d4356f19602267a490bf489db
+    60cc5597905caf699222fcb4856550a27174124d4356f19602267a490bf489db \
+    58231af11cbf09d3dcb53837b2dccf02fb30953c6bfa52fd7e2ba1908071b529
 check_vendor_patch xpu/exl3xpu/inkling2/dense.py trellis-inkling-dense-w8a8-prefill.patch
 check_vendor_patch xpu/exl3xpu/inkling2/vendor/inkling2_vision.py trellis-inkling-vision-qkv.patch
 
@@ -307,6 +308,8 @@ timeout --kill-after=12s "${seconds}s" docker run --rm --init --name "$name" \
     --env "INKLING2_NATIVE_DEPTH_MIX=${INKLING2_NATIVE_DEPTH_MIX:-0}" \
     --env "INKLING2_QKV_LIB=${INKLING2_QKV_LIB:-}" \
     --env "INKLING2_QKV_SPLITS=${INKLING2_QKV_SPLITS:-2}" \
+    --env "INKLING2_OPROJ_XMX=${INKLING2_OPROJ_XMX:-1}" \
+    --env "INKLING2_OPROJ_SPLITS=${INKLING2_OPROJ_SPLITS:-6}" \
     --env "INKLING2_PREP_LIB=${INKLING2_PREP_LIB:-}" \
     --env "INKLING2_NATIVE_MERGE=${INKLING2_NATIVE_MERGE:-0}" \
     --env "INKLING2_FUSE_PAGED_GATE=${INKLING2_FUSE_PAGED_GATE:-0}" \

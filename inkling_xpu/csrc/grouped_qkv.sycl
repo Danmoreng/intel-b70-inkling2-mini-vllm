@@ -5,9 +5,36 @@
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 namespace {
 namespace es = sycl::ext::intel::esimd;
 using i8 = int8_t;
+using bf16 = sycl::ext::oneapi::bfloat16;
+
+ESIMD_INLINE es::simd<i8, 512> load_w512(const i8 *p) {
+    using namespace es;
+    constexpr auto stream = properties{cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached>};
+    const auto *u = reinterpret_cast<const uint32_t *>(p);
+    simd<uint32_t, 128> w;
+    w.template select<64, 1>(0) = block_load<uint32_t, 64>(u, stream);
+    w.template select<64, 1>(64) = block_load<uint32_t, 64>(u + 64, stream);
+    return w.template bit_cast_view<i8>().read();
+}
+
+static void reduce_splits_esimd(sycl::queue &q, const float *temp, float *out, int rows, int n, int nt, int splits) {
+    q.parallel_for(sycl::range<1>(size_t(rows) * nt), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+        using namespace es;
+        int idx = int(id[0]), tile = idx % nt, row = idx / nt;
+        simd<float, 16> sum = 0.f;
+        for (int i = 0; i < splits; ++i)
+            sum += block_load<float, 16>(temp + (size_t(i * rows + row) * nt + tile) * 16);
+        if (tile * 16 + 15 < n)
+            block_store<float, 16>(out + size_t(row) * n + tile * 16, sum);
+        else
+            for (int lane = 0; lane < n - tile * 16; ++lane)
+                out[size_t(row) * n + tile * 16 + lane] = sum[lane];
+    });
+}
 
 template <int M, bool Accurate>
 static void project(sycl::queue &q, const float *xq, const float *xk, const float *xv, const i8 *qw,
@@ -16,7 +43,7 @@ static void project(sycl::queue &q, const float *xq, const float *xk, const floa
     int groups = k / 32, nt = (n + 15) / 16;
     q.parallel_for(sycl::range<1>(3 * groups), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
         using namespace es;
-        int ag = id[0], g = ag % groups, which = ag / groups;
+        int ag = int(id[0]), g = ag % groups, which = ag / groups;
         const float *x = which == 0 ? xq : which == 1 ? xk : xv;
 #pragma unroll
         for (int row = 0; row < M; ++row) {
@@ -36,52 +63,125 @@ static void project(sycl::queue &q, const float *xq, const float *xk, const floa
             }
         }
     });
-    q.parallel_for(sycl::range<1>(nt * splits), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    q.parallel_for(sycl::range<1>(size_t(nt) * splits), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
         using namespace es;
-        int tile = id[0] % nt, part = id[0] / nt;
+        int tile = int(id[0]) % nt, part = int(id[0]) / nt;
         int which = tile * 16 < first_k ? 0 : tile * 16 < first_v ? 1 : 2;
         simd<float, M * 16> sum = 0.f;
         int len = (groups + splits - 1) / splits, first = part * len,
             end = (first + len < groups ? first + len : groups);
-        for (int g = first; g < end; ++g) {
-            int ag = which * groups + g;
-            auto a = block_load<i8, M * 32>(qa + (ag * (Accurate ? 2 : 1)) * M * 32);
-            auto b = block_load<i8, 512>(qw + (tile * groups + g) * 512);
-            simd<int, M * 16> z = 0;
-            auto d = xmx::dpas<8, M, int, int, i8, i8>(z, b, a);
-            simd<float, M * 16> dot = convert<float>(d);
-            if constexpr (Accurate) {
-                auto lo = block_load<i8, M * 32>(qa + (ag * 2 + 1) * M * 32);
-                dot += convert<float>(xmx::dpas<8, M, int, int, i8, i8>(z, b, lo)) * (1.f / 128.f);
-            }
-            auto bs = convert<float>(block_load<sycl::half, 16>(sc + (tile * groups + g) * 16));
+        if (first < end) {
+            simd<i8, 512> bnext = load_w512(qw + (size_t(tile) * groups + first) * 512);
+            for (int g = first; g < end; ++g) {
+                simd<i8, 512> b = bnext;
+                if (g + 1 < end)
+                    bnext = load_w512(qw + (size_t(tile) * groups + g + 1) * 512);
+                int ag = which * groups + g;
+                auto a = block_load<i8, M * 32>(qa + (ag * (Accurate ? 2 : 1)) * M * 32);
+                simd<int, M * 16> z = 0;
+                auto d = xmx::dpas<8, M, int, int, i8, i8>(z, b, a);
+                simd<float, M * 16> dot = convert<float>(d);
+                if constexpr (Accurate) {
+                    auto lo = block_load<i8, M * 32>(qa + (ag * 2 + 1) * M * 32);
+                    dot += convert<float>(xmx::dpas<8, M, int, int, i8, i8>(z, b, lo)) * (1.f / 128.f);
+                }
+                auto bs = convert<float>(block_load<sycl::half, 16>(sc + (size_t(tile) * groups + g) * 16));
 #pragma unroll
-            for (int row = 0; row < M; ++row)
-                sum.template select<16, 1>(row * 16) +=
-                    simd<float, 16>(dot.template select<16, 1>(row * 16)) * bs * as[ag * M + row];
+                for (int row = 0; row < M; ++row)
+                    sum.template select<16, 1>(row * 16) +=
+                        simd<float, 16>(dot.template select<16, 1>(row * 16)) * bs * as[ag * M + row];
+            }
         }
 #pragma unroll
         for (int row = 0; row < M; ++row)
             if (row < rows) {
                 simd<float, 16> v = sum.template select<16, 1>(row * 16);
                 if (splits > 1)
-                    block_store<float, 16>(temp + ((part * rows + row) * nt + tile) * 16, v);
+                    block_store<float, 16>(temp + (size_t(part * rows + row) * nt + tile) * 16, v);
                 else if (tile * 16 + 15 < n)
-                    block_store<float, 16>(out + row * n + tile * 16, v);
+                    block_store<float, 16>(out + size_t(row) * n + tile * 16, v);
                 else
                     for (int lane = 0; lane < n - tile * 16; ++lane)
-                        out[row * n + tile * 16 + lane] = v[lane];
+                        out[size_t(row) * n + tile * 16 + lane] = v[lane];
             }
     });
     if (splits > 1)
-        q.parallel_for(sycl::range<1>(rows * n), [=](sycl::id<1> id) {
-            int flat = id[0], row = flat / n, col = flat % n;
-            float v = 0;
-            for (int i = 0; i < splits; ++i)
-                v += temp[(i * rows + row) * nt * 16 + col];
-            out[flat] = v;
-        });
+        reduce_splits_esimd(q, temp, out, rows, n, nt, splits);
 }
+
+template <int M, bool Accurate, typename TIn>
+static void project_single(sycl::queue &q, const TIn *x, const i8 *qw, const sycl::half *sc, i8 *qa, float *as,
+                           float *temp, float *out, int rows, int k, int n, int splits) {
+    int groups = k / 32, nt = (n + 15) / 16;
+    q.parallel_for(sycl::range<1>(groups), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+        using namespace es;
+        int g = int(id[0]);
+#pragma unroll
+        for (int row = 0; row < M; ++row) {
+            simd<float, 32> v = 0;
+            if (row < rows) {
+                if constexpr (std::is_same_v<TIn, float>)
+                    v = block_load<float, 32>(x + size_t(row) * k + g * 32);
+                else
+                    v = convert<float>(block_load<bf16, 32>(x + size_t(row) * k + g * 32));
+            }
+            float scale = hmax<float>(abs(v)) / 127.f;
+            if (scale < 1.e-15f)
+                scale = 1.e-15f;
+            as[g * M + row] = scale;
+            v /= scale;
+            simd<i8, 32> hi = convert<i8>(rnde<float>(v));
+            block_store<i8, 32>(qa + ((g * (Accurate ? 2 : 1)) * M + row) * 32, hi);
+            if constexpr (Accurate) {
+                simd<i8, 32> lo = convert<i8>(rnde<float>((v - convert<float>(hi)) * 128.f));
+                block_store<i8, 32>(qa + ((g * 2 + 1) * M + row) * 32, lo);
+            }
+        }
+    });
+    q.parallel_for(sycl::range<1>(size_t(nt) * splits), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+        using namespace es;
+        int tile = int(id[0]) % nt, part = int(id[0]) / nt;
+        simd<float, M * 16> sum = 0.f;
+        int len = (groups + splits - 1) / splits, first = part * len,
+            end = (first + len < groups ? first + len : groups);
+        if (first < end) {
+            simd<i8, 512> bnext = load_w512(qw + (size_t(tile) * groups + first) * 512);
+            for (int g = first; g < end; ++g) {
+                simd<i8, 512> b = bnext;
+                if (g + 1 < end)
+                    bnext = load_w512(qw + (size_t(tile) * groups + g + 1) * 512);
+                auto a = block_load<i8, M * 32>(qa + (g * (Accurate ? 2 : 1)) * M * 32);
+                simd<int, M * 16> z = 0;
+                auto d = xmx::dpas<8, M, int, int, i8, i8>(z, b, a);
+                simd<float, M * 16> dot = convert<float>(d);
+                if constexpr (Accurate) {
+                    auto lo = block_load<i8, M * 32>(qa + (g * 2 + 1) * M * 32);
+                    dot += convert<float>(xmx::dpas<8, M, int, int, i8, i8>(z, b, lo)) * (1.f / 128.f);
+                }
+                auto bs = convert<float>(block_load<sycl::half, 16>(sc + (size_t(tile) * groups + g) * 16));
+#pragma unroll
+                for (int row = 0; row < M; ++row)
+                    sum.template select<16, 1>(row * 16) +=
+                        simd<float, 16>(dot.template select<16, 1>(row * 16)) * bs * as[g * M + row];
+            }
+        }
+#pragma unroll
+        for (int row = 0; row < M; ++row)
+            if (row < rows) {
+                simd<float, 16> v = sum.template select<16, 1>(row * 16);
+                if (splits > 1)
+                    block_store<float, 16>(temp + (size_t(part * rows + row) * nt + tile) * 16, v);
+                else if (tile * 16 + 15 < n)
+                    block_store<float, 16>(out + size_t(row) * n + tile * 16, v);
+                else
+                    for (int lane = 0; lane < n - tile * 16; ++lane)
+                        out[size_t(row) * n + tile * 16 + lane] = v[lane];
+            }
+    });
+    if (splits > 1)
+        reduce_splits_esimd(q, temp, out, rows, n, nt, splits);
+}
+
 at::Tensor dense(at::Tensor x, at::Tensor xk, at::Tensor xv, at::Tensor w, at::Tensor s, int64_t n,
                  int64_t first_k, int64_t first_v, int64_t splits, bool accurate) {
     int rows = x.size(0), k = x.size(1),
@@ -129,6 +229,56 @@ at::Tensor dense(at::Tensor x, at::Tensor xk, at::Tensor xv, at::Tensor w, at::T
     default:
         DISPATCH(8);
     }
+#undef CALL
+#undef DISPATCH
+    return out;
+}
+
+at::Tensor single(at::Tensor x, at::Tensor w, at::Tensor s, int64_t n, int64_t splits, bool accurate) {
+    int rows = x.size(0), k = x.size(1),
+        m = rows == 1   ? 1
+            : rows <= 2 ? 2
+            : rows <= 4 ? 4
+                        : 8,
+        nt = (n + 15) / 16;
+    const bool is_bf16 = x.scalar_type() == at::kBFloat16;
+    TORCH_CHECK(x.is_xpu() && x.is_contiguous() && (x.scalar_type() == at::kFloat || is_bf16) && rows > 0 &&
+                rows <= 8 && k % 32 == 0 && n > 0 && splits > 0 && splits <= 32 && w.device() == x.device() &&
+                s.device() == x.device() && w.is_contiguous() && s.is_contiguous() &&
+                w.scalar_type() == at::kChar && s.scalar_type() == at::kHalf &&
+                w.numel() == int64_t(nt) * 16 * k && s.numel() == w.numel() / 32);
+    auto fopt = x.options().dtype(at::kFloat);
+    auto qa = at::empty({int64_t(k) * m * (accurate ? 2 : 1)}, x.options().dtype(at::kChar));
+    auto as = at::empty({k / 32, m}, fopt);
+    auto temp = at::empty({splits > 1 ? splits * rows * nt * 16 : 0}, fopt),
+         out = at::empty({rows, n}, fopt);
+    auto &q = c10::xpu::getCurrentXPUStream(x.device().index()).queue();
+#define CALL_S(M, A, T)                                                                                      \
+    project_single<M, A, T>(q, reinterpret_cast<const T *>(x.data_ptr()), w.data_ptr<i8>(),                  \
+                            reinterpret_cast<const sycl::half *>(s.data_ptr()), qa.data_ptr<i8>(),           \
+                            as.data_ptr<float>(), temp.data_ptr<float>(), out.data_ptr<float>(), rows, k, n, \
+                            splits)
+#define DISPATCH_S(M)                                                                                        \
+    if (is_bf16) {                                                                                           \
+        if (accurate) { CALL_S(M, true, bf16); } else { CALL_S(M, false, bf16); }                            \
+    } else {                                                                                                 \
+        if (accurate) { CALL_S(M, true, float); } else { CALL_S(M, false, float); }                          \
+    }
+    switch (m) {
+    case 1:
+        DISPATCH_S(1);
+        break;
+    case 2:
+        DISPATCH_S(2);
+        break;
+    case 4:
+        DISPATCH_S(4);
+        break;
+    default:
+        DISPATCH_S(8);
+    }
+#undef CALL_S
+#undef DISPATCH_S
     return out;
 }
 } // namespace
@@ -136,4 +286,6 @@ TORCH_LIBRARY(inkling_qkv, m) {
     m.def("dense(Tensor q, Tensor k, Tensor v, Tensor packed, Tensor scales, int columns, int k_offset, int "
           "v_offset, int splits, bool accurate) -> Tensor",
           &dense);
+    m.def("single(Tensor x, Tensor packed, Tensor scales, int columns, int splits, bool accurate) -> Tensor",
+          &single);
 }
