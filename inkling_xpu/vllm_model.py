@@ -194,7 +194,13 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
 
     def _decode_global(self, visit, q, k, v, pos, rel, proj, sink, batch, *, gate=None):
         key_cache, value_cache = self._pages(visit, batch)
-        self._store_kv(key_cache, value_cache, k, v, batch.out_cache_loc)
+        if (not self.packed_kv and self.native_prep and key_cache.dtype == torch.float8_e4m3fn
+                and k.dtype == torch.bfloat16 and hasattr(torch.ops.inkling_prep, "store_fp8_kv")):
+            torch.ops.inkling_prep.store_fp8_kv(
+                batch.caches[self.visit_slot[visit]], batch.out_cache_loc, k.contiguous(), v.contiguous()
+            )
+        else:
+            self._store_kv(key_cache, value_cache, k, v, batch.out_cache_loc)
         if self.batch_layout is not None:
             out = batch_xmx(q, key_cache, value_cache, batch.block_table, batch.seq_lens, pos, rel, proj, sink,
                             paged_splits(batch.total_tokens, self.batch_layout[2]), self.batch_layout,
@@ -323,7 +329,8 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
         self._st_req_slots = torch.zeros(1, dtype=torch.int32, device=positions.device)
         self._st_slot = torch.zeros(size, dtype=torch.long, device=positions.device)
         self._st_pos = positions
-        self.swa_pos[0, positions.remainder(RING)] = positions.int()
+        self._st_pos_i32 = positions.int().contiguous()
+        self.swa_pos[0, positions.remainder(RING)] = self._st_pos_i32
         self.conv_pos[0, positions.remainder(CONV_RING)] = positions
         return self._forward_body(ids, positions, batch, None, embeds, return_hidden=True)
 
@@ -554,9 +561,10 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
                                seq_lens=batch.seq_lens[index:index + 1], out_cache_loc=batch.out_cache_loc[rows],
                                total_tokens=start + count, first_position=start)
 
-    def _local_batch(self, q, k, v, pages, lengths, pos, rel, proj, sink):
-        return batch_xmx(q, k, v, pages, lengths, pos, rel, proj, sink, self._local_parts, self.batch_layout,
-                         local=True)
+    def _local_batch(self, q, k, v, pages, lengths, pos, rel, proj, sink, *, gate=None):
+        out = batch_xmx(q, k, v, pages, lengths, pos, rel, proj, sink, self._local_parts, self.batch_layout,
+                        local=True)
+        return out if gate is None else out.reshape_as(gate) * gate
 
     def _verify_batch(self, ids, positions, batch, embeds, requests, offsets):
         slots = [slot for slot, _, _, _ in requests]
@@ -588,7 +596,8 @@ class Inkling2B70ForCausalLM(Inkling2LoopForConditionalGeneration):
         _, self._local_parts = self._batch_splits(batch.total_tokens, width)
         self.local_xmx = self._local_batch
         try:
-            self.swa_pos[self._st_slot, positions.remainder(RING)] = positions.int()
+            self._st_pos_i32 = positions.int().contiguous()
+            self.swa_pos[self._st_slot, positions.remainder(RING)] = self._st_pos_i32
             self.conv_pos[self._st_slot, positions.remainder(CONV_RING)] = positions
             return self._forward_body(ids, positions, batch, None, embeds, return_hidden=True)
         finally:

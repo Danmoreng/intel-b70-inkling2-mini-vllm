@@ -7,11 +7,91 @@
 
 namespace {
 using bf16 = sycl::ext::oneapi::bfloat16;
+using fp16 = sycl::half;
+
+static inline uint8_t bf16_to_fp8_e4m3fn(bf16 x) {
+    uint32_t u = sycl::bit_cast<uint32_t>(float(x));
+    uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
+    uint32_t abs_u = u & 0x7FFFFFFFu;
+    if (abs_u >= 0x7F800000u)
+        return sign | 0x7Fu; // Inf or NaN -> NaN in e4m3fn
+    if (abs_u >= 0x43E00000u)
+        return sign | 0x7Eu; // Clamp to max finite 448.0
+    int exp = static_cast<int>(abs_u >> 23) - 127;
+    uint32_t mant = abs_u & 0x7FFFFFu;
+    if (exp < -6) {
+        // Subnormal in e4m3fn (bias=7, min normal exp=-6, min subnormal=2^-9)
+        if (exp < -10)
+            return sign;
+        uint32_t full = 0x800000u | mant;
+        int shift = 14 - exp; // exp=-7 -> shift=21, exp=-9 -> shift=23, exp=-10 -> shift=24
+        uint32_t q = full >> shift;
+        uint32_t rem = full & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (q & 1u)))
+            q += 1u;
+        return sign | static_cast<uint8_t>(q);
+    }
+    // Normal: 3 mantissa bits (shift 20), round-to-nearest-even
+    uint32_t e4 = static_cast<uint32_t>(exp + 7);
+    uint32_t m3 = mant >> 20;
+    uint32_t rem = mant & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        m3 += 1u;
+        if (m3 == 8u) {
+            m3 = 0u;
+            e4 += 1u;
+        }
+    }
+    if (e4 > 15u || (e4 == 15u && m3 == 7u))
+        return sign | 0x7Eu;
+    return sign | static_cast<uint8_t>((e4 << 3) | m3);
+}
+
+void store_fp8_kv(at::Tensor cache, at::Tensor slot_mapping, at::Tensor key, at::Tensor value) {
+    // cache: [num_pages, Hkv=8, page_tokens, 2*D=256] uint8/int8/float8_e4m3fn (may have padded page stride)
+    constexpr int HK = 8, D = 128;
+    const int m = key.size(0);
+    TORCH_CHECK(cache.is_xpu() && cache.dim() == 4 && cache.size(1) == HK && cache.size(3) == 2 * D &&
+                cache.stride(3) == 1 &&
+                (cache.scalar_type() == at::kByte || cache.scalar_type() == at::kChar ||
+                 cache.scalar_type() == at::kFloat8_e4m3fn));
+    TORCH_CHECK(slot_mapping.is_xpu() && slot_mapping.is_contiguous() && slot_mapping.scalar_type() == at::kLong &&
+                slot_mapping.numel() == m);
+    for (const auto &t : {key, value})
+        TORCH_CHECK(t.is_xpu() && t.is_contiguous() && t.scalar_type() == at::kBFloat16 &&
+                    t.sizes() == at::IntArrayRef({m, HK, D}));
+    const int pg = cache.size(2);
+    const int64_t page_stride = cache.stride(0);
+    const int64_t head_stride = cache.stride(1);
+    const int64_t pos_stride = cache.stride(2);
+    auto *dst = reinterpret_cast<uint8_t *>(cache.data_ptr());
+    const auto *slots = slot_mapping.data_ptr<int64_t>();
+    const auto *ks = reinterpret_cast<const bf16 *>(key.data_ptr());
+    const auto *vs = reinterpret_cast<const bf16 *>(value.data_ptr());
+    c10::xpu::getCurrentXPUStream(cache.device().index()).queue().parallel_for(
+        sycl::range<1>(size_t(m) * HK * D), [=](sycl::id<1> id) {
+            const size_t i = id[0];
+            const int d = int(i % D);
+            const int h = int((i / D) % HK);
+            const int row = int(i / (HK * D));
+            const int64_t slot = slots[row];
+            if (slot < 0)
+                return;
+            const int64_t page = slot / pg;
+            const int64_t pos = slot % pg;
+            const int64_t base = page * page_stride + int64_t(h) * head_stride + pos * pos_stride;
+            dst[base + d] = bf16_to_fp8_e4m3fn(ks[i]);
+            dst[base + D + d] = bf16_to_fp8_e4m3fn(vs[i]);
+        });
+}
+
 std::vector<at::Tensor> prepare(at::Tensor qrgs, at::Tensor k, at::Tensor v, at::Tensor pos, at::Tensor qs,
                                 at::Tensor rs, at::Tensor kw, at::Tensor vw, at::Tensor conv, at::Tensor rp,
                                 std::optional<at::Tensor> local_k, std::optional<at::Tensor> local_v,
                                 double qlimit, double rlimit, double alpha, double floor,
-                                std::optional<at::Tensor> row_slots, std::optional<at::Tensor> row_starts) {
+                                std::optional<at::Tensor> row_slots, std::optional<at::Tensor> row_starts,
+                                bool fp16_q) {
     constexpr int H = 24, HK = 8, D = 128, DR = 16, KC = HK * D, QC = H * D, RC = H * DR;
     const int m = k.size(0), ring = conv.size(1), channels = conv.size(2);
     const bool local = bool(local_k), dyn = k.size(1) > KC;
@@ -45,8 +125,8 @@ std::vector<at::Tensor> prepare(at::Tensor qrgs, at::Tensor k, at::Tensor v, at:
         slots = local_k->size(0) / conv.size(0);
     }
     auto fo = qrgs.options(), bo = fo.dtype(at::kBFloat16);
-    auto qo = at::empty({m, H, D}, bo), ro = at::empty({m, H, DR}, fo), go = at::empty({m, QC}, fo),
-         so = at::empty({m, H}, fo);
+    auto qo = at::empty({m, H, D}, fp16_q ? fo.dtype(at::kHalf) : bo), ro = at::empty({m, H, DR}, fo),
+         go = at::empty({m, QC}, fo), so = at::empty({m, H}, fo);
     auto ko = local ? at::empty({0}, bo) : at::empty({m, HK, D}, bo),
          vo = local ? at::empty({0}, bo) : at::empty({m, HK, D}, bo);
     const float *raw = qrgs.data_ptr<float>(), *ks = k.data_ptr<float>(), *vs = v.data_ptr<float>(),
@@ -54,7 +134,8 @@ std::vector<at::Tensor> prepare(at::Tensor qrgs, at::Tensor k, at::Tensor v, at:
                 *wv = vw.data_ptr<float>();
     auto *history = conv.data_ptr<float>();
     auto *positions = pos.data_ptr<int64_t>(), *ring_positions = rp.data_ptr<int64_t>();
-    auto *q_out = reinterpret_cast<bf16 *>(qo.data_ptr());
+    auto *q_out_bf16 = fp16_q ? nullptr : reinterpret_cast<bf16 *>(qo.data_ptr());
+    auto *q_out_fp16 = fp16_q ? reinterpret_cast<fp16 *>(qo.data_ptr()) : nullptr;
     auto *k_out = reinterpret_cast<bf16 *>((local ? *local_k : ko).data_ptr()),
          *v_out = reinterpret_cast<bf16 *>((local ? *local_v : vo).data_ptr());
     auto *r_out = ro.data_ptr<float>(), *gate = go.data_ptr<float>(), *sink = so.data_ptr<float>();
@@ -76,7 +157,11 @@ std::vector<at::Tensor> prepare(at::Tensor qrgs, at::Tensor k, at::Tensor v, at:
             float sq = sycl::reduce_over_group(it.get_group(), q * q, sycl::plus<float>());
             float sr = sycl::reduce_over_group(it.get_group(), r * r, sycl::plus<float>());
             float tau = dyn ? 1.f + ta * sycl::log(sycl::fmax((float(p) + 1.f) / tf, 1.f)) : 1.f;
-            q_out[row * QC + dim] = bf16(q * sycl::fmin(ql / (sycl::sqrt(sq) + 1e-6f), 1.f) * tau);
+            bf16 qv = bf16(q * sycl::fmin(ql / (sycl::sqrt(sq) + 1e-6f), 1.f) * tau);
+            if (fp16_q)
+                q_out_fp16[row * QC + dim] = fp16(float(qv));
+            else
+                q_out_bf16[row * QC + dim] = qv;
             if (lane < DR)
                 r_out[(row * H + h) * DR + lane] = r * sycl::fmin(rl / (sycl::sqrt(sr) + 1e-6f), 1.f) * tau;
             gate[row * QC + dim] = 1.f / (1.f + sycl::exp(-x[QC + RC + dim]));
@@ -145,10 +230,12 @@ at::Tensor output_conv(at::Tensor x, at::Tensor weight, at::Tensor ring, at::Ten
 }
 } // namespace
 TORCH_LIBRARY(inkling_prep, m) {
+    m.def("store_fp8_kv(Tensor(a!) cache, Tensor slot_mapping, Tensor key, Tensor value) -> ()", &store_fp8_kv);
     m.def("output_conv(Tensor x, Tensor weight, Tensor(a!) ring, Tensor tags, Tensor positions, "
           "Tensor slots, Tensor starts, int offset) -> Tensor", &output_conv);
     m.def("forward(Tensor qrgs, Tensor k, Tensor v, Tensor positions, Tensor qscale, Tensor rscale, Tensor "
           "kw, Tensor vw, Tensor(a!) conv, Tensor conv_positions, Tensor(b!)? local_k, Tensor(c!)? local_v, "
-          "float qlimit, float rlimit, float alpha, float floor, Tensor? row_slots=None, Tensor? row_starts=None) -> Tensor[]",
+          "float qlimit, float rlimit, float alpha, float floor, Tensor? row_slots=None, Tensor? row_starts=None, "
+          "bool fp16_q=False) -> Tensor[]",
           &prepare);
 }

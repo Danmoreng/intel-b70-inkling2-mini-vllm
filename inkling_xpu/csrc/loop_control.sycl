@@ -422,7 +422,13 @@ at::Tensor merge_attention_impl(const at::Tensor &partial, const at::Tensor &lse
     return out;
 }
 at::Tensor merge_attention(const at::Tensor &partial, const at::Tensor &lse) {
-    return merge_attention_impl(partial, lse, nullptr);
+    TORCH_CHECK(partial.dim() == 4);
+    const int64_t queries = partial.size(1);
+    if (queries == 1)
+        return merge_attention_impl<false, 1>(partial, lse, nullptr);
+    if (queries == 2)
+        return merge_attention_impl<false, 2>(partial, lse, nullptr);
+    return merge_attention_impl<false, 4>(partial, lse, nullptr);
 }
 at::Tensor merge_attention_gated(const at::Tensor &partial, const at::Tensor &lse, const at::Tensor &gate) {
     return merge_attention_impl<true>(partial, lse, &gate);

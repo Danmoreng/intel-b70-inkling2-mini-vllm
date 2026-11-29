@@ -82,13 +82,15 @@ def paged_xmx(q, key_cache, value_cache, pages, length, pos, rel, proj, sink, pa
     attention = ops.paged_xmx
     if optimize and hasattr(ops, "paged_xmx_optimized"):
         attention = ops.paged_xmx_optimized
+    q16 = q if q.dtype == torch.float16 and q.is_contiguous() else q.half().contiguous()
+    p32 = pos if pos.dtype == torch.int32 and pos.is_contiguous() else pos.int().contiguous()
     attention(
-        q.half().contiguous(),
+        q16,
         key_cache,
         value_cache,
         pages,
         length,
-        pos.int().contiguous(),
+        p32,
         (rel.float() @ proj.float()).contiguous(),
         sink.contiguous(),
         partial,
@@ -107,26 +109,37 @@ def paged_xmx(q, key_cache, value_cache, pages, length, pos, rel, proj, sink, pa
 def local_splits(tokens, rows):
     if TUNE_VERIFY and tokens >= 4096 and 2 <= rows <= 8:
         return _LOCAL_FULL_WINDOW[rows - 2]
+    if TUNE_VERIFY and tokens >= 4096 and rows == 1:
+        return 64
     return 16
 
 
-def local_xmx(q, k, v, ring_positions, length, pos, rel, proj, sink, *, parts=16):
+def local_xmx(q, k, v, ring_positions, length, pos, rel, proj, sink, *, parts=16, gate=None):
     rows, heads, width = q.shape
     partial = q.new_empty((parts, rows, heads, width), dtype=torch.float32)
     lse = q.new_empty((parts, rows, heads), dtype=torch.float32)
-    torch.ops.inkling2_xpu.local_xmx(
-        q.half().contiguous(),
+    q16 = q if q.dtype == torch.float16 and q.is_contiguous() else q.half().contiguous()
+    p32 = pos if pos.dtype == torch.int32 and pos.is_contiguous() else pos.int().contiguous()
+    ops = torch.ops.inkling2_xpu
+    ops.local_xmx(
+        q16,
         k,
         v,
         ring_positions,
         length,
-        pos.int().contiguous(),
+        p32,
         (rel.float() @ proj.float()).contiguous(),
         sink.contiguous(),
         partial,
         lse,
     )
-    return merge_splits(partial, lse)
+    if gate is None:
+        return merge_splits(partial, lse)
+    if FUSE_PAGED_GATE and gate.dtype == torch.float32 and gate.is_contiguous():
+        if OPTIMIZE_PAGED_VERIFY and hasattr(ops, "merge_attention_gated_optimized"):
+            return ops.merge_attention_gated_optimized(partial, lse, gate)
+        return ops.merge_attention_gated(partial, lse, gate)
+    return merge_splits(partial, lse).reshape_as(gate) * gate
 
 
 def batch_xmx(q, k, v, pages, lengths, positions, rel, proj, sink, parts, layout, *, local, packed=False):
@@ -134,8 +147,10 @@ def batch_xmx(q, k, v, pages, lengths, positions, rel, proj, sink, parts, layout
     rows, heads, width = q.shape
     partial = q.new_empty((parts, rows, heads, width), dtype=torch.float32)
     lse = q.new_empty((parts, rows, heads), dtype=torch.float32)
+    q16 = q if q.dtype == torch.float16 and q.is_contiguous() else q.half().contiguous()
+    p32 = positions if positions.dtype == torch.int32 and positions.is_contiguous() else positions.int().contiguous()
     torch.ops.inkling2_xpu.batch_xmx(
-        q.half().contiguous(), k, v, pages, lengths, positions.int().contiguous(),
+        q16, k, v, pages, lengths, p32,
         (rel.float() @ proj.float()).contiguous(), sink.contiguous(), offsets, slots,
         partial, lse, local, packed, max_rows,
     )
