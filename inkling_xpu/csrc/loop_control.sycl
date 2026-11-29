@@ -568,8 +568,299 @@ at::Tensor draft_mix_norm(const at::Tensor& a, const at::Tensor& b, const at::Te
     });
     return out;
 }
+static inline uint32_t murmur3_rotl32(uint32_t v, int shift) {
+    return (v << shift) | (v >> (32 - shift));
+}
+static inline uint32_t murmur3_mix(uint32_t h, uint32_t key) {
+    key *= 0xCC9E2D51u;
+    key = murmur3_rotl32(key, 15);
+    key *= 0x1B873593u;
+    h ^= key;
+    h = murmur3_rotl32(h, 13);
+    return h * 5u + 0xE6546B64u;
+}
+static inline uint32_t murmur3_fmix32(uint32_t h) {
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    h *= 0xC2B2AE35u;
+    return h ^ (h >> 16);
+}
+static inline uint32_t murmur3_hash32(int64_t seed, int64_t pos, uint32_t offset) {
+    uint32_t h = 0u;
+    h = murmur3_mix(h, uint32_t(uint64_t(seed) & 0xFFFFFFFFull));
+    h = murmur3_mix(h, uint32_t((uint64_t(seed) >> 32) & 0xFFFFFFFFull));
+    h = murmur3_mix(h, uint32_t(uint64_t(pos) & 0xFFFFFFFFull));
+    h = murmur3_mix(h, offset);
+    return murmur3_fmix32(h ^ 16u);
+}
+static inline float murmur3_uniform32(int64_t seed, int64_t pos, uint32_t offset) {
+    uint32_t r = murmur3_hash32(seed, pos, offset);
+    int32_t hi16 = int32_t(r >> 16);
+    int32_t lo16 = int32_t(r & 0xFFFFu);
+    return float(hi16) * 1.52587890625e-05f + (float(lo16) + 0.5f) * 2.3283064365386963e-10f;
+}
+static inline float log1p_neg_stable(float value) {
+    float p = 1.0f / 8.0f;
+    p = 1.0f / 7.0f + value * p;
+    p = 1.0f / 6.0f + value * p;
+    p = 1.0f / 5.0f + value * p;
+    p = 1.0f / 4.0f + value * p;
+    p = 1.0f / 3.0f + value * p;
+    p = 1.0f / 2.0f + value * p;
+    p = 1.0f + value * p;
+    float series = -value * p;
+    float direct = sycl::log(sycl::fmax(1.0f - value, 5.960464477539063e-08f));
+    return value < 0.25f ? series : direct;
+}
+
+// Fused multi-step DSpark Markov RNN + shortlist folded correction + softcap + Top-K +
+// adaptive confidence + exact vLLM MurmurHash3 Gumbel-Max + sparse O(K) DraftLogitsCache update.
+at::Tensor dspark_markov_propose(
+    const at::Tensor &base,         // [B, steps, S] float32
+    const at::Tensor &indices,      // [B, steps, S] int64
+    const at::Tensor &context,      // [B, steps, 384] float32
+    const at::Tensor &anchor,       // [B] int64
+    const at::Tensor &markov_w1,    // [V, 128] bfloat16
+    const at::Tensor &recurrent,    // [384, 256] float32
+    const at::Tensor &fold,         // [V, 128] bfloat16
+    const at::Tensor &bias,         // [V] float32
+    const at::Tensor &start,        // [B] int32 or int64
+    const at::Tensor &slots,        // [B] int64
+    const at::Tensor &temperature,  // [max_slots] float32
+    const at::Tensor &seeds,        // [max_slots] int64
+    at::Tensor logits_cache,        // [max_slots, width, V] float32 (mutated sparsely in-place)
+    at::Tensor prev_ids,            // [max_slots, width, K] int32 (mutated in-place)
+    double cap_d,
+    int64_t topk,
+    bool adaptive,
+    double adaptive_thresh_d,
+    double greedy_conf_temp_d,
+    bool reference_math) {
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    constexpr int MAX_R = 256, WG = 256;
+    TORCH_CHECK(base.is_xpu() && base.is_contiguous() && base.scalar_type() == at::kFloat && base.dim() == 3);
+    const int B = base.size(0), steps = base.size(1), S = base.size(2);
+    const int K = int(topk);
+    const int R = int(markov_w1.size(1));
+    const int R3 = 3 * R;
+    TORCH_CHECK((R == 128 || R == 256) && B >= 1 && B <= 16 && steps >= 1 && steps <= 8 && S >= 1 && S <= WG &&
+                K >= 1 && K <= 32 && K <= S);
+    TORCH_CHECK(indices.is_xpu() && indices.is_contiguous() && indices.scalar_type() == at::kLong &&
+                indices.sizes() == base.sizes());
+    TORCH_CHECK(context.is_xpu() && context.is_contiguous() && context.scalar_type() == at::kFloat &&
+                context.sizes() == at::IntArrayRef({B, steps, R3}));
+    TORCH_CHECK(anchor.is_xpu() && anchor.is_contiguous() && anchor.scalar_type() == at::kLong &&
+                anchor.numel() == B);
+    TORCH_CHECK(markov_w1.is_xpu() && markov_w1.is_contiguous() && markov_w1.scalar_type() == at::kBFloat16 &&
+                markov_w1.dim() == 2 && markov_w1.size(1) == R);
+    TORCH_CHECK(recurrent.is_xpu() && recurrent.is_contiguous() && recurrent.scalar_type() == at::kBFloat16 &&
+                recurrent.sizes() == at::IntArrayRef({R3, 2 * R}));
+    TORCH_CHECK(fold.is_xpu() && fold.is_contiguous() && fold.scalar_type() == at::kBFloat16 &&
+                fold.dim() == 2 && fold.size(1) == R);
+    TORCH_CHECK(bias.is_xpu() && bias.is_contiguous() && bias.scalar_type() == at::kFloat && bias.dim() == 1);
+    TORCH_CHECK(start.is_xpu() && start.is_contiguous() &&
+                (start.scalar_type() == at::kInt || start.scalar_type() == at::kLong) && start.numel() == B);
+    TORCH_CHECK(slots.is_xpu() && slots.is_contiguous() && slots.scalar_type() == at::kLong && slots.numel() == B);
+    TORCH_CHECK(temperature.is_xpu() && temperature.is_contiguous() && temperature.scalar_type() == at::kFloat);
+    TORCH_CHECK(seeds.is_xpu() && seeds.is_contiguous() && seeds.scalar_type() == at::kLong);
+    TORCH_CHECK(logits_cache.is_xpu() && logits_cache.scalar_type() == at::kFloat && logits_cache.dim() == 3 &&
+                logits_cache.stride(2) == 1);
+    TORCH_CHECK(prev_ids.is_xpu() && prev_ids.scalar_type() == at::kInt && prev_ids.dim() == 3 &&
+                prev_ids.size(2) == K && prev_ids.stride(2) == 1);
+
+    auto proposals = at::empty({B, steps}, anchor.options());
+    const float *base_p = base.data_ptr<float>();
+    const int64_t *idx_p = indices.data_ptr<int64_t>();
+    const float *ctx_p = context.data_ptr<float>();
+    const int64_t *anc_p = anchor.data_ptr<int64_t>();
+    const bf16 *w1_p = reinterpret_cast<const bf16 *>(markov_w1.data_ptr());
+    const uint32_t *rec_p = reinterpret_cast<const uint32_t *>(recurrent.data_ptr());
+    const uint32_t *fold_p = reinterpret_cast<const uint32_t *>(fold.data_ptr());
+    const float *bias_p = bias.data_ptr<float>();
+    const bool start_i64 = start.scalar_type() == at::kLong;
+    const int32_t *start32_p = start_i64 ? nullptr : start.data_ptr<int32_t>();
+    const int64_t *start64_p = start_i64 ? start.data_ptr<int64_t>() : nullptr;
+    const int64_t *slot_p = slots.data_ptr<int64_t>();
+    const float *temp_p = temperature.data_ptr<float>();
+    const int64_t *seed_p = seeds.data_ptr<int64_t>();
+    float *cache_p = logits_cache.data_ptr<float>();
+    const int64_t cache_s0 = logits_cache.stride(0), cache_s1 = logits_cache.stride(1);
+    int32_t *prev_p = prev_ids.data_ptr<int32_t>();
+    const int64_t prev_s0 = prev_ids.stride(0), prev_s1 = prev_ids.stride(1);
+    int64_t *prop_p = proposals.data_ptr<int64_t>();
+    const float cap = float(cap_d), inv_cap = 1.0f / float(cap_d);
+    const float adaptive_thresh = float(adaptive_thresh_d);
+    const float greedy_conf_temp = float(greedy_conf_temp_d);
+
+    auto &q = c10::xpu::getCurrentXPUStream(base.device().index()).queue();
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<float, 1> state_s(sycl::range<1>(MAX_R), h);
+        sycl::local_accessor<float, 1> inp_s(sycl::range<1>(2 * MAX_R), h);
+        sycl::local_accessor<float, 1> raw_s(sycl::range<1>(3 * MAX_R), h);
+        sycl::local_accessor<float, 1> lat_s(sycl::range<1>(MAX_R), h);
+        sycl::local_accessor<float, 1> top_val(sycl::range<1>(32), h);
+        sycl::local_accessor<int32_t, 1> top_id(sycl::range<1>(32), h);
+        sycl::local_accessor<int64_t, 1> shared_meta(sycl::range<1>(2), h); // [0]=prev_tok, [1]=keep
+        h.parallel_for(sycl::nd_range<1>(B * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int b = it.get_group(0), t = it.get_local_id(0);
+            auto grp = it.get_group();
+            if (t < R)
+                state_s[t] = 0.f;
+            if (t == 0) {
+                shared_meta[0] = anc_p[b];
+                shared_meta[1] = 1;
+            }
+            const int64_t slot = slot_p[b];
+            const float raw_temp = temp_p[slot];
+            const int64_t req_seed = seed_p[slot];
+            const int64_t start_pos = start_i64 ? start64_p[b] : int64_t(start32_p[b]);
+            sycl::group_barrier(grp);
+
+            for (int step = 0; step < steps; ++step) {
+                const int64_t prev_tok = shared_meta[0];
+                const bool keep_now = shared_meta[1] != 0;
+                if (!keep_now) {
+                    if (t == 0)
+                        prop_p[b * steps + step] = -1;
+                    continue;
+                }
+                if (t < R) {
+                    inp_s[t] = state_s[t];
+                    inp_s[R + t] = float(w1_p[prev_tok * R + t]);
+                }
+                sycl::group_barrier(grp);
+
+                // 1) Markov RNN projection: BF16 recurrent[3R, 2R] @ inp[2R] + context[b, step, 3R]
+                auto unpack_lo = [](uint32_t p) -> float { return sycl::bit_cast<float>(p << 16); };
+                auto unpack_hi = [](uint32_t p) -> float { return sycl::bit_cast<float>(p & 0xFFFF0000u); };
+                for (int row = t; row < R3; row += WG) {
+                    const auto *rec4 = reinterpret_cast<const sycl::vec<uint32_t, 4> *>(rec_p + row * R);
+                    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+                    for (int k8 = 0; k8 < (2 * R) / 8; ++k8) {
+                        sycl::vec<uint32_t, 4> w = rec4[k8];
+                        int b0 = k8 * 8;
+                        acc0 += unpack_lo(w[0]) * inp_s[b0] + unpack_hi(w[0]) * inp_s[b0 + 1];
+                        acc1 += unpack_lo(w[1]) * inp_s[b0 + 2] + unpack_hi(w[1]) * inp_s[b0 + 3];
+                        acc2 += unpack_lo(w[2]) * inp_s[b0 + 4] + unpack_hi(w[2]) * inp_s[b0 + 5];
+                        acc3 += unpack_lo(w[3]) * inp_s[b0 + 6] + unpack_hi(w[3]) * inp_s[b0 + 7];
+                    }
+                    float rv = ((acc0 + acc1) + (acc2 + acc3)) + ctx_p[(b * steps + step) * R3 + row];
+                    raw_s[row] = float(bf16(rv));
+                }
+                sycl::group_barrier(grp);
+
+                // 2) BF16 gate / candidate / latent update
+                if (t < R) {
+                    bf16 g = bf16(1.f / (1.f + sycl::exp(-raw_s[t])));
+                    bf16 c = bf16(sycl::tanh(raw_s[R + t]));
+                    bf16 one_m_g = bf16(1.f - float(g));
+                    bf16 st = bf16(float(g) * state_s[t] + float(one_m_g) * float(c));
+                    state_s[t] = float(st);
+                    lat_s[t] = float(bf16(sycl::tanh(raw_s[2 * R + t])));
+                }
+                sycl::group_barrier(grp);
+
+                // 3) Shortlist folded correction + softcap (1 thread per candidate c < S)
+                float my_val = -INFINITY;
+                int32_t my_id = -1;
+                if (t < S) {
+                    const int64_t off = (int64_t(b) * steps + step) * S + t;
+                    const int64_t tid = idx_p[off];
+                    my_id = int32_t(tid);
+                    const auto *fp4 = reinterpret_cast<const sycl::vec<uint32_t, 4> *>(fold_p + tid * (R / 2));
+                    float dot0 = 0.f, dot1 = 0.f, dot2 = 0.f, dot3 = 0.f;
+                    for (int k8 = 0; k8 < R / 8; ++k8) {
+                        sycl::vec<uint32_t, 4> f = fp4[k8];
+                        int b0 = k8 * 8;
+                        dot0 += unpack_lo(f[0]) * lat_s[b0] + unpack_hi(f[0]) * lat_s[b0 + 1];
+                        dot1 += unpack_lo(f[1]) * lat_s[b0 + 2] + unpack_hi(f[1]) * lat_s[b0 + 3];
+                        dot2 += unpack_lo(f[2]) * lat_s[b0 + 4] + unpack_hi(f[2]) * lat_s[b0 + 5];
+                        dot3 += unpack_lo(f[3]) * lat_s[b0 + 6] + unpack_hi(f[3]) * lat_s[b0 + 7];
+                    }
+                    float corr = ((dot0 + dot1) + (dot2 + dot3)) + bias_p[tid];
+                    if (reference_math) {
+                        float comb = float(bf16(base_p[off] + float(bf16(corr))));
+                        my_val = float(bf16(cap * sycl::tanh(comb * inv_cap)));
+                    } else {
+                        my_val = cap * sycl::tanh((base_p[off] + corr) * inv_cap);
+                    }
+                }
+
+                // 4) Exact Top-K selection over S shortlist candidates
+                float cur_v = my_val;
+                for (int k = 0; k < K; ++k) {
+                    float mv = sycl::reduce_over_group(grp, cur_v, sycl::maximum<float>());
+                    int winner = sycl::reduce_over_group(grp, (t < S && cur_v == mv) ? t : 1024, sycl::minimum<int>());
+                    if (t == winner) {
+                        top_val[k] = cur_v;
+                        top_id[k] = my_id;
+                        cur_v = -INFINITY;
+                    }
+                }
+                sycl::group_barrier(grp);
+
+                // 5) Sparse O(K) DraftLogitsCache update (clear previous K entries, then write new K entries)
+                float *cache_row = cache_p + slot * cache_s0 + int64_t(step) * cache_s1;
+                int32_t *prev_row = prev_p + slot * prev_s0 + int64_t(step) * prev_s1;
+                if (t < K) {
+                    int32_t old_id = prev_row[t];
+                    if (old_id >= 0)
+                        cache_row[old_id] = -INFINITY;
+                }
+                sycl::group_barrier(grp);
+                if (t < K) {
+                    int32_t nid = top_id[t];
+                    cache_row[nid] = top_val[t];
+                    prev_row[t] = nid;
+                }
+
+                // 6) Adaptive confidence (max softmax prob over Top-K)
+                float eff_t = (raw_temp > 0.f) ? sycl::fmax(raw_temp, 0.01f) : greedy_conf_temp;
+                float s_max = top_val[0] / eff_t;
+                float ex = (t < K) ? sycl::exp(top_val[t] / eff_t - s_max) : 0.f;
+                float sum_e = sycl::reduce_over_group(grp, ex, sycl::plus<float>());
+                float conf = 1.f / sum_e;
+
+                // 7) Exact vLLM MurmurHash3 FP32 Gumbel-Max over the K finite candidates
+                float g_score = -INFINITY;
+                int32_t g_tid = 0x7fffffff;
+                if (t < K) {
+                    g_tid = top_id[t];
+                    float lv = top_val[t];
+                    if (raw_temp == 0.f) {
+                        g_score = lv;
+                    } else {
+                        int64_t step_seed = req_seed ^ (int64_t(step) << 32);
+                        int64_t draft_pos = (start_pos + step) + (int64_t(1) << 30);
+                        float u = murmur3_uniform32(step_seed, draft_pos, uint32_t(g_tid));
+                        float gn = -sycl::log(-log1p_neg_stable(u));
+                        g_score = lv / raw_temp + gn;
+                    }
+                }
+                float best_g = sycl::reduce_over_group(grp, g_score, sycl::maximum<float>());
+                int32_t best_tid = sycl::reduce_over_group(
+                    grp, (t < K && g_score == best_g) ? g_tid : 0x7fffffff, sycl::minimum<int32_t>());
+
+                if (t == 0) {
+                    prop_p[b * steps + step] = int64_t(best_tid);
+                    shared_meta[0] = int64_t(best_tid);
+                    if (adaptive)
+                        shared_meta[1] = (conf >= adaptive_thresh) ? 1 : 0;
+                }
+                sycl::group_barrier(grp);
+            }
+        });
+    });
+    return proposals;
+}
 } // namespace
 TORCH_LIBRARY_FRAGMENT(inkling2_xpu, m) {
+    m.def("dspark_markov_propose(Tensor base, Tensor indices, Tensor context, Tensor anchor, Tensor markov_w1, "
+          "Tensor recurrent, Tensor fold, Tensor bias, Tensor start, Tensor slots, Tensor temperature, Tensor seeds, "
+          "Tensor(a!) logits_cache, Tensor(b!) prev_ids, float cap, int topk, bool adaptive, float adaptive_thresh, "
+          "float greedy_conf_temp, bool reference_math) -> Tensor",
+          dspark_markov_propose);
     m.def("draft_mix_norm(Tensor a, Tensor b, Tensor c, Tensor final, Tensor mix, Tensor norms) -> Tensor",
           draft_mix_norm);
     m.def("route_projection(Tensor x, Tensor packed_weight) -> Tensor", route_projection);

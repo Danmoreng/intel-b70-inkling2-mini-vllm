@@ -72,6 +72,12 @@ class InklingDraft:
             self.draft_norms = torch.stack([*norms, self.w["markov_head.dflare_norm.weight"]]).float()
         else:
             self.draft_mix_norm = None
+        self.native_markov = (
+            os.environ.get("INKLING2_NATIVE_MARKOV", "1") == "1"
+            and hasattr(torch.ops.inkling2_xpu, "dspark_markov_propose")
+        )
+        self.adaptive_threshold = float(os.environ.get("INKLING2_ADAPTIVE_THRESHOLD", "0.75"))
+        self.greedy_conf_temp = float(os.environ.get("INKLING2_GREEDY_CONF_TEMP", "0.01"))
         self.prefill_mix_taps = os.environ.get("INKLING2_DRAFT_PREFILL_TAPS", "0") == "1"
         self.warmed = set()
         self.max_context = max_context
@@ -123,6 +129,7 @@ class InklingDraft:
         self.recurrent, self.context = (
             v.contiguous() for v in weight.split([2 * self.rank, 2 * self.width], dim=1)
         )
+        self.recurrent_bf16 = self.recurrent.to(torch.bfloat16).contiguous()
 
     def fork(self):
         """Share read-only weights. Each request slot owns its KV and recurrent state."""
@@ -391,6 +398,38 @@ class InklingDraft:
             base, indices = base.topk(self.shortlist, dim=-1)
             if projection is not None:
                 indices = projection.ids[indices]
+            if (
+                self.native_markov
+                and sampling is not None
+                and sampling.prev_ids is not None
+                and 0 < sampling.topk <= 32
+                and not sampling.fp64
+                and self.rank in (128, 256)
+                and self.shortlist <= 256
+                and isinstance(start, torch.Tensor)
+            ):
+                return torch.ops.inkling2_xpu.dspark_markov_propose(
+                    base.contiguous(),
+                    indices.contiguous(),
+                    context.contiguous(),
+                    anchor.contiguous(),
+                    self.w["markov_head.markov_w1.weight"].contiguous(),
+                    self.recurrent_bf16,
+                    self.fold,
+                    self.bias,
+                    start.reshape(-1).contiguous(),
+                    sampling.slot.contiguous(),
+                    sampling.temperature,
+                    sampling.seed,
+                    sampling.logits,
+                    sampling.prev_ids,
+                    float(self.cap),
+                    int(sampling.topk),
+                    bool(sampling.adaptive),
+                    float(self.adaptive_threshold),
+                    float(self.greedy_conf_temp),
+                    bool(self.reference_math),
+                )
             folded = F.embedding(indices, self.fold).float()
             biases = self.bias[indices]
         state = hidden.new_zeros((batch_size, self.rank))
@@ -447,8 +486,9 @@ class BatchedDraftFeatures:
 class DraftSampling:
     """Use vLLM's position-keyed draft RNG and its matching rejection sampler."""
 
-    def __init__(self, width, logits, device, fp64):
+    def __init__(self, width, logits, device, fp64, prev_ids=None):
         self.logits = logits
+        self.prev_ids = prev_ids
         vocab = logits.shape[-1]
         self.adaptive = os.environ.get("INKLING2_DSPARK_ADAPTIVE", "0") == "1"
         self.confidence = [None] * width if self.adaptive else []
@@ -525,10 +565,23 @@ class InklingDSparkSpeculator(BaseSpeculator):
             else:
                 logits = torch.full((slots, self.width, vocab), -float("inf"), device=device, dtype=torch.float32)
                 self.draft_logits = logits
-            self.joint_sampling = DraftSampling(self.width, logits, device,
-                                                config.model_config.use_fp64_gumbel)
+            topk = int(os.environ.get("INKLING2_DRAFT_SAMPLE_TOPK", "0"))
+            prev_ids = (
+                torch.full((slots, self.width, topk), -1, dtype=torch.int32, device=device)
+                if 0 < topk <= 32
+                else None
+            )
+            self.joint_sampling = DraftSampling(
+                self.width, logits, device, config.model_config.use_fp64_gumbel, prev_ids=prev_ids
+            )
             self.samplers = [
-                DraftSampling(self.width, logits[i:i + 1], device, config.model_config.use_fp64_gumbel)
+                DraftSampling(
+                    self.width,
+                    logits[i:i + 1],
+                    device,
+                    config.model_config.use_fp64_gumbel,
+                    prev_ids=None if prev_ids is None else prev_ids[i:i + 1],
+                )
                 for i in range(slots)
             ]
 
