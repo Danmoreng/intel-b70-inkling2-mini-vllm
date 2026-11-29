@@ -103,6 +103,10 @@ def main():
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument("--batching-4k", action="store_true",
                         help="Report pure decode at 4K from one client up to the configured slot count.")
+    subset.add_argument("--single-client-sweep", action="store_true",
+                        help="Replay the archived single-client context sweep, including its warmups.")
+    parser.add_argument("--scenario", action="append", default=[], metavar="NAME",
+                        help="Limit --single-client-sweep to the named R12 scenarios, in archive order.")
     parser.add_argument("--batching-slots", choices=(2, 4), type=int,
                         help="Worker slots for the 4K sweep (default: 4).")
     subset.add_argument(
@@ -116,6 +120,8 @@ def main():
         parser.error("--ordinary requires --batching-4k")
     if args.batching_slots is not None and not args.batching_4k:
         parser.error("--batching-slots requires --batching-4k")
+    if args.scenario and not args.single_client_sweep:
+        parser.error("--scenario requires --single-client-sweep")
     slots = (args.batching_slots or 4) if args.batching_4k else 1
     for filename, expected in PINNED.items():
         if hashlib.sha256((args.reference_repo / filename).read_bytes()).hexdigest() != expected:
@@ -135,6 +141,14 @@ def main():
     bench.MODEL = MODEL
     bench.CHAT_TEMPLATE_KWARGS = {"reasoning_effort": "none"}
     cases = bench.load_scenarios(args.reference_repo / "benchmarks/current-profile-scenarios.json")
+    if args.single_client_sweep:
+        cases = [s for s in cases if s.concurrency == 1 and s.group in ("phase-sweep", "full-context")]
+        selected = set(args.scenario)
+        unknown = selected.difference(s.name for s in cases)
+        if unknown:
+            parser.error(f"Unknown single-client scenario: {', '.join(sorted(unknown))}")
+        if selected:
+            cases = [s for s in cases if s.name in selected]
     if args.isolated_prefix:
         cases = [s for s in cases if s.name == "prefix-64k-cold-warm"]
     if args.batching_4k:
@@ -178,6 +192,7 @@ def main():
         "models": models,
         "reasoning_effort": "none",
         "thinking_token_budget": 0,
+        "scenarios": [case.name for case in cases],
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     for case in cases:

@@ -17,15 +17,19 @@ Run **Inkling 2 Mini on one 32 GB Intel Arc Pro B70** with a **262,144-token con
 
 On the 29 November 2026 optimized EXL3 stack (adaptive DSpark-7, compact 128-GRF EXL3 verification, streaming XMX INT8 dense/DSpark projections, native SYCL Markov proposer and top-256 shortlist, and SLM-shared XMX attention), a single client sweeps coding prompts from **2,048** up to **261,120 input tokens** (`+1,024` output = exact **262,144** window) at **180 W** on the two-slot vision-enabled worker:
 
-- **Adaptive DSpark-7 decode (`T=0.6`, 1,024 tokens, 2-seed mean):** **165.9 tok/s** at 4K, **161.1 tok/s** at 8K, **134.4 tok/s** at 64K (**134.3 tok/s** across a 6-seed Django/SymPy 64K suite, **137.4 tok/s** warmed), **122.1 tok/s** at 128K and **115.7 tok/s** at 256K (**1.6×–2.65×** faster than ordinary decode).
-- **Ordinary decode (no drafter):** **70.8 tok/s** at 2K, **69.2 tok/s** at 8K, **60.3 tok/s** at 64K, **53.1 tok/s** at 128K and **43.6 tok/s** at 256K.
+- **Adaptive DSpark-7 decode (`T=0.6`, 1,024 tokens, 2-seed mean):** **165.9 tok/s** at 4K, **161.1 tok/s** at 8K, **134.4 tok/s** at 64K (**134.3 tok/s** across a 6-seed Django/SymPy 64K suite, **137.4 tok/s** warmed), **122.1 tok/s** at 128K and **115.7 tok/s** at 256K.
+- **Ordinary decode (`T=0.6`, 256 tokens, seed 42):** **70.8 tok/s** at 2K, **69.2 tok/s** at 8K, **60.3 tok/s** at 64K, **53.1 tok/s** at 128K and **43.6 tok/s** at 256K.
 - **Cold prefill & prefix reuse:** **3,566 tok/s** at 2K, **2,997 tok/s** at 64K and **2,141 tok/s** at 256K; warm prefix hits return the first token in **8–153 ms** across the entire 2K–256K range.
 
-![Inkling 2 Mini long-context coding throughput at 180 W across 2K to 256K tokens: cold prefill, adaptive DSpark-7 vs. ordinary decode, warm prefix TTFT and decode energy.](benchmarks/2026-11-29/context-sweep-180w.png)
+[29 Nov 2026 coding sweep and 64K Pi verification](benchmarks/2026-11-29/README.md) · [Archived R12 sweep and replay method](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
 
-![Before vs. after optimization at 180 W: 23 November baseline vs. 29 November optimized decode and cold prefill throughput plotted at exact measured Inkling input token counts.](benchmarks/2026-11-29/before-vs-after-180w.png)
+### R12 single-client replay at 180 W
 
-[29 Nov 2026 context sweep, before/after comparison and 64K Pi verification](benchmarks/2026-11-29/README.md) · [Earlier 23 Nov single-slot Qwen comparison](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
+The optimized build replayed the frozen R12 source-review requests at three context points with one slot, `T=1.0`, and 1,024 generated tokens per request. The chart shows the medians at the actual Inkling input lengths, with one observation at 230,861 tokens.
+
+![Cold prefill and active decode on the optimized Inkling build at 9,526, 77,274 and 230,861 input tokens.](benchmarks/2026-11-29/r12-single-client.png)
+
+[Per-request measurements](benchmarks/2026-11-29/r12-single-client.json) · [R12 pilot setup](benchmarks/2026-11-29/README.md#r12-single-client-pilot)
 
 ## Concurrent serving at 180 W
 

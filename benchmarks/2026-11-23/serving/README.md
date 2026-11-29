@@ -62,3 +62,16 @@ The raw directories hold request settings, prompt bytes, streamed event timings,
 uv run --with matplotlib==3.11.2 python scripts/report-serving-matrix.py \
   --output benchmarks/2026-11-23/serving
 ```
+
+### Compare Inkling revisions on the same context sweep
+
+Start the newer Inkling build with one slot, the same checkpoint and the recipe above. `--single-client-sweep` selects the nine cold context scenarios and their original warmups. A repeatable `--scenario` option can select a smaller pilot. The reporter pairs requests against the archived Inkling results by repeat, prompt hash, request settings and actual token counts. It checks the runtime image, serving command except for the port, checkpoint receipt and 180 W power limit. The largest R12 request has 230,861 input tokens. The separate coding sweep covers the full 262,144-token window with 1,024 output tokens.
+
+```bash
+python3 scripts/bench-serving-matrix.py --single-client-sweep \
+  --reference-repo "$QWEN" --reference-run "$REFERENCE" \
+  --base http://127.0.0.1:8093 --output "$OUT/single-client"
+python3 scripts/report-serving-matrix.py \
+  --inkling-baseline benchmarks/2026-11-23/serving/waves.json \
+  --inkling-run "$OUT/single-client" --output "$OUT/matched"
+```

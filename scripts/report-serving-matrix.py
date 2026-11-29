@@ -184,6 +184,83 @@ def context(waves):
     )
 
 
+def matched_single_client(baseline, current):
+    archive = load_json(baseline)
+    manifest = load_json(current / "manifest.json")
+    completed = load_json(current / "completed.json")
+    old_runtime, new_runtime = archive["runtime"], load_json(current / "runtime.json")
+    checkpoint = "/lab/models/exl3/checkpoint.json"
+
+    def command_without_port(runtime):
+        command = runtime["command"][:]
+        command[command.index("--port") + 1] = "<benchmark-port>"
+        return command
+
+    require(
+        archive["reference"] == manifest["reference_revision"]
+        and archive["fixtures"] == manifest["fixture_inventories"]
+        and archive["power_cap_w"] == manifest["power_w"] == 180
+        and manifest["reasoning_effort"] == "none"
+        and manifest["thinking_token_budget"] == 0
+        and manifest["container"]["max_num_seqs"] == 1
+        and old_runtime["image_id"] == new_runtime["image_id"]
+        and old_runtime["file_sha256"][checkpoint] == new_runtime["file_sha256"][checkpoint]
+        and command_without_port(old_runtime) == command_without_port(new_runtime),
+        "The reference, checkpoint or serving settings differ",
+    )
+    old = archive["measured"]["Inkling"]
+    new = [read_wave(p.parent) for p in sorted((current / "matrix").glob("*/summary.json"))]
+    selected = set(manifest["scenarios"])
+    require(selected and selected == {r["scenario"] for r in new}, "The measured scenarios differ from the manifest")
+    require(set(context(new)) == {pair for pair in context(old) if pair[1] in selected},
+            "Expected frozen single-client context scenarios")
+    pairs = []
+    for _, name in context(new):
+        before, after = select(old, name), select(new, name)
+        require(len(before) == len(after), f"Incomplete scenario {name}")
+        for a, b in zip(before, after):
+            require(
+                a["clients"] == b["clients"] == 1
+                and a["cached_tokens"] == b["cached_tokens"] == 0
+                and all(a[key] == b[key] for key in (
+                    "repeat", "group", "source_sha256", "workload_sha256", "client_prompt_tokens", "output_tokens",
+                )),
+                f"Unpaired request {name} repeat {a['repeat']}",
+            )
+            pairs.append({"before": a, "after": b})
+    return {
+        "reference": archive["reference"],
+        "power_w": 180,
+        "before_revision": old_runtime["recipe_revision"],
+        "after_revision": new_runtime["recipe_revision"],
+        "before_start": archive["start"],
+        "after_start": manifest["start"],
+        "after_end": completed["end"],
+        "pairs": pairs,
+    }
+
+
+def matched_single_client_table(data):
+    waves = [p["before"] for p in data["pairs"]]
+    lines = [
+        "# Matched R12 single-client context replay at 180 W",
+        "",
+        f"Inkling revisions `{data['before_revision'][:7]}` and `{data['after_revision'][:7]}` on one Arc Pro B70.",
+        "Both use the frozen R12 requests, one slot, `T=1.0`, `top_p=0.95`, `top_k=20` and 1,024 output tokens.",
+        "Each row shows the median across the paired waves. Every measured prompt was uncached.",
+        "",
+        "| R12 case | Pairs | Actual Inkling input tokens, median | Cold prefill before → after | Decode before → after |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for _, name in context(waves):
+        pairs = [p for p in data["pairs"] if p["before"]["scenario"] == name]
+        before, after = ([p[side] for p in pairs] for side in ("before", "after"))
+        prefill = f"{mid(before, 'prefill_tps'):,.0f} → {mid(after, 'prefill_tps'):,.0f} tok/s"
+        decode = f"{mid(before, 'decode_tps'):.2f} → {mid(after, 'decode_tps'):.2f} tok/s"
+        lines.append(f"| {name} | {len(pairs)} | {mid(before, 'prompt_tokens'):,.0f} | {prefill} | {decode} |")
+    return "\n".join(lines) + "\n"
+
+
 def concurrent_point(rows, field):
     if field == "mean_queue_s":
         return median(r["queue_s"] / r["clients"] for r in rows)
@@ -471,7 +548,27 @@ def main():
     parser.add_argument("--inkling-run", type=Path)
     parser.add_argument("--reference-run", type=Path)
     parser.add_argument("--isolated-run", type=Path)
+    parser.add_argument("--inkling-baseline", type=Path,
+                        help="Archived waves.json to match against a single-client Inkling run.")
     args = parser.parse_args()
+    if args.inkling_baseline is not None:
+        if args.inkling_run is None or args.reference_run or args.isolated_run:
+            parser.error("--inkling-baseline requires --inkling-run and a single-client replay")
+        data = matched_single_client(args.inkling_baseline, args.inkling_run)
+        args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "matched-waves.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
+        (args.output / "matched-measurements.md").write_text(matched_single_client_table(data))
+        fields = ("scenario", "repeat", "prompt_tokens", "output_tokens", "prefill_tps", "decode_tps", "ttft_s",
+                  "draft_tokens", "accepted_tokens", "source_sha256", "workload_sha256")
+        current = {
+            "recipe_revision": data["after_revision"],
+            "reference_revision": data["reference"],
+            "power_w": data["power_w"],
+            "start": data["after_start"],
+            "waves": [{key: p["after"][key] for key in fields} for p in data["pairs"]],
+        }
+        (args.output / "current-waves.json").write_text(json.dumps(current, indent=2, allow_nan=False) + "\n")
+        return
     args.output.mkdir(parents=True, exist_ok=True)
     src = args.output / "waves.json"
     raw = [args.inkling_run, args.reference_run, args.isolated_run]

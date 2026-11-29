@@ -28,11 +28,21 @@ Each context point constructs a realistic coding prompt from archived Django and
 
 Raw summary JSON files: [context-sweep-dspark.json](context-sweep-dspark.json) · [context-sweep-ordinary.json](context-sweep-ordinary.json)
 
-## Before vs. after optimization (23 Nov vs. 29 Nov, 180 W)
+The throughput ratio in the coding sweep uses the two output budgets described above. It includes the effects of continuation length and seed selection.
 
-![Before vs. after optimization at 180 W plotted at exact measured Inkling input token counts](before-vs-after-180w.png)
+## R12 single-client pilot
 
-Because the 23 November R12 source-review sweep (`T=1.0`, single-slot, 625–230,861 actual Inkling tokens) and the 29 November Django/SymPy coding sweep (`T=0.6`, 2-slot, 2,048–261,120 actual Inkling tokens) measure different token points and prompt distributions, both curves are plotted at their **exact measured Inkling input token counts** on a log₂ axis.
+The optimized build replayed three groups from the 23 November R12 source-review archive at 180 W, with one slot, `T=1.0`, `top_p=0.95`, `top_k=20`, and 1,024 output tokens per request. Each measured request used an uncached prompt. The replay verifier checked all nine requests against the archive by prompt hash, request settings including the seed, and actual input and output token counts. Context labels are medians across the requests in each group. The longest context has one measured request.
+
+![Cold prefill and active decode on the optimized Inkling build with frozen R12 source-review requests.](r12-single-client.png)
+
+[Per-request measurements](r12-single-client.json) · [R12 data and replay setup](../2026-11-23/serving/README.md#compare-inkling-revisions-on-the-same-context-sweep)
+
+```bash
+uv run --with matplotlib==3.11.2 python scripts/plot-matched-serving.py \
+  --input benchmarks/2026-11-29/r12-single-client.json \
+  --output benchmarks/2026-11-29/r12-single-client.png
+```
 
 ## Concurrent 4-slot R12 4K replay (180 W)
 
