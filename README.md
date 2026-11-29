@@ -23,24 +23,26 @@ On the 29 November 2026 optimized EXL3 stack (adaptive DSpark-7, compact 128-GRF
 
 ![Inkling 2 Mini long-context coding throughput at 180 W across 2K to 256K tokens: cold prefill, adaptive DSpark-7 vs. ordinary decode, warm prefix TTFT and decode energy.](benchmarks/2026-11-29/context-sweep-180w.png)
 
-[29 Nov 2026 context sweep, optimization breakdown and 64K Pi verification](benchmarks/2026-11-29/README.md) · [Earlier 23 Nov single-slot Qwen comparison](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
+![Before vs. after optimization at 180 W: 23 November baseline vs. 29 November optimized decode and cold prefill throughput plotted at exact measured Inkling input token counts.](benchmarks/2026-11-29/before-vs-after-180w.png)
+
+[29 Nov 2026 context sweep, before/after comparison and 64K Pi verification](benchmarks/2026-11-29/README.md) · [Earlier 23 Nov single-slot Qwen comparison](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
 
 ## Concurrent serving at 180 W
 
-The Observatory serves **two requests at once** with adaptive DSpark B7. Additional arrivals queue until a slot and sufficient KV cache are available. The 23 November scaling study below shows how decode scales on a worker configured with four slots (measured before the 29 November kernel optimizations). Rates are output tokens per second, measured only while every request is decoding.
+The Observatory serves **two requests at once** with adaptive DSpark B7. Additional arrivals queue until a slot and sufficient KV cache are available. The table below replays the exact R12 4K code-review workload on a four-slot worker at **180 W**, comparing the **29 November optimized DSpark B7** stack against the **23 November baseline** (DSpark B7 and ordinary decode). Rates are output tokens per second, measured only while every request is decoding.
 
-| Active requests | DSpark B7 total | Per request | Total vs. 1 | Ordinary total | Per request | Total vs. 1 |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 82.8 | 82.8 | 1.00× | 58.5 | 58.5 | 1.00× |
-| 2 | 94.6 | 47.3 | 1.14× | 93.9 | 46.9 | 1.61× |
-| 3 | 101.8 | 33.9 | 1.23× | 112.6 | 37.5 | 1.93× |
-| 4 | 106.3 | 26.6 | 1.28× | 122.3 | 30.6 | 2.09× |
+| Active requests | 29 Nov DSpark B7 total | Per request | Total vs. 1 | 23 Nov DSpark B7 total (per req.) | 23 Nov Ordinary total (per req.) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **95.8** | **95.8** | 1.00× | 82.8 (82.8) | 58.5 (58.5) |
+| 2 | **115.0** | **57.5** | 1.20× | 94.6 (47.3) | 93.9 (46.9) |
+| 3 | **118.1** | **39.4** | 1.23× | 101.8 (33.9) | 112.6 (37.5) |
+| 4 | **116.6** | **29.1** | 1.22× | 106.3 (26.6) | 122.3 (30.6) |
 
-![Inkling 2 Mini pure decode at 180 W. Combined and mean per-request output throughput for one to four simultaneous requests.](benchmarks/2026-11-23/batching/serving-4k.png)
+The 29 November optimizations raise pure concurrent DSpark decode by **+15.7%** at 1 request (`82.8 → 95.8 tok/s`), **+21.6%** at 2 requests (`94.6 → 115.0 tok/s`), **+16.0%** at 3 requests (`101.8 → 118.1 tok/s`), and **+9.7%** at 4 requests (`106.3 → 116.6 tok/s`).
 
-On the deployed two-slot worker, the same DSpark replay reached **80.7 tok/s** for one request and **93.6 tok/s combined** for two (**46.8 tok/s per request**, 1.16× the single-request throughput). Open circles mark this retest.
+![Archived 23 November pure decode baseline at 180 W. Combined and mean per-request output throughput for one to four simultaneous requests.](benchmarks/2026-11-23/batching/serving-4k.png)
 
-Each request used a nominal 4K code-review prompt and generated 1,024 sampled tokens. Values are medians of five measured waves at one request and three at each higher concurrency. [Measurement method, per-wave data and reproduction commands](benchmarks/2026-11-23/batching/README.md)
+Each request used a nominal 4K code-review prompt and generated 1,024 sampled tokens. Values are medians of five measured waves at one request and three at each higher concurrency. [29 Nov per-wave DSpark data](benchmarks/2026-11-29/batching-dspark-4slot.json) · [23 Nov baseline method, 2-slot Observatory retest and reproduction commands](benchmarks/2026-11-23/batching/README.md)
 
 ## Peak throughput at 230 W
 

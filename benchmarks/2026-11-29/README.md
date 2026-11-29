@@ -28,6 +28,25 @@ Each context point constructs a realistic coding prompt from archived Django and
 
 Raw summary JSON files: [context-sweep-dspark.json](context-sweep-dspark.json) · [context-sweep-ordinary.json](context-sweep-ordinary.json)
 
+## Before vs. after optimization (23 Nov vs. 29 Nov, 180 W)
+
+![Before vs. after optimization at 180 W plotted at exact measured Inkling input token counts](before-vs-after-180w.png)
+
+Because the 23 November R12 source-review sweep (`T=1.0`, single-slot, 625–230,861 actual Inkling tokens) and the 29 November Django/SymPy coding sweep (`T=0.6`, 2-slot, 2,048–261,120 actual Inkling tokens) measure different token points and prompt distributions, both curves are plotted at their **exact measured Inkling input token counts** on a log₂ axis.
+
+## Concurrent 4-slot R12 4K replay (180 W)
+
+Replaying the identical 23 November R12 4K code-review batching suite (`bench-serving-matrix.py --batching-4k`, `reasoning_effort=none`, 1,024 sampled output tokens, 4 slots, vision enabled) on the 29 November optimized DSpark B7 stack:
+
+| Active requests | 29 Nov DSpark B7 total (tok/s) | Per request (tok/s) | Total vs. 1 | 23 Nov DSpark B7 total (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **95.8** | **95.8** | 1.00× | 82.8 | +15.7% |
+| 2 | **115.0** | **57.5** | 1.20× | 94.6 | +21.6% |
+| 3 | **118.1** | **39.4** | 1.23× | 101.8 | +16.0% |
+| 4 | **116.6** | **29.1** | 1.22× | 106.3 | +9.7% |
+
+Per-wave raw data: [batching-dspark-4slot.json](batching-dspark-4slot.json)
+
 ## Summary of November 29 decode optimizations (`69c8296` → `ca71f63`)
 
 All improvements preserve the **EXL3 4-bit** expert format, **262,144-token** context, **FP8 E4M3** global KV cache, **2 serving slots**, **vision**, and lossless target verification:

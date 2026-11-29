@@ -1,0 +1,179 @@
+{
+  "date": "2026-11-29",
+  "power_w": 180,
+  "max_num_seqs": 4,
+  "mode": "adaptive_dspark_b7",
+  "workload": "R12 4K code review, 1,024 sampled tokens, reasoning_effort=none",
+  "summary": [
+    {
+      "scenario": "phase-4k-c1",
+      "clients": 1,
+      "waves": 5,
+      "median_aggregate_decode_tps": 95.84,
+      "median_per_client_decode_tps": 95.84
+    },
+    {
+      "scenario": "concurrency-4k-c2",
+      "clients": 2,
+      "waves": 3,
+      "median_aggregate_decode_tps": 115.03,
+      "median_per_client_decode_tps": 57.52
+    },
+    {
+      "scenario": "concurrency-4k-c3",
+      "clients": 3,
+      "waves": 3,
+      "median_aggregate_decode_tps": 118.07,
+      "median_per_client_decode_tps": 39.36
+    },
+    {
+      "scenario": "concurrency-4k-c4",
+      "clients": 4,
+      "waves": 3,
+      "median_aggregate_decode_tps": 116.56,
+      "median_per_client_decode_tps": 29.14
+    }
+  ],
+  "waves": [
+    {
+      "scenario": "phase-4k-c1",
+      "repeat": 1,
+      "clients": 1,
+      "generated_tokens": 953,
+      "sampled_seconds": 8.546089347000816,
+      "intervals": 33,
+      "aggregate_decode_tps": 111.512992821032,
+      "mean_decode_tps_per_client": 111.512992821032
+    },
+    {
+      "scenario": "phase-4k-c1",
+      "repeat": 2,
+      "clients": 1,
+      "generated_tokens": 944,
+      "sampled_seconds": 9.849872129998403,
+      "intervals": 38,
+      "aggregate_decode_tps": 95.83880760492198,
+      "mean_decode_tps_per_client": 95.83880760492198
+    },
+    {
+      "scenario": "phase-4k-c1",
+      "repeat": 3,
+      "clients": 1,
+      "generated_tokens": 958,
+      "sampled_seconds": 10.079035193004529,
+      "intervals": 39,
+      "aggregate_decode_tps": 95.04878013174425,
+      "mean_decode_tps_per_client": 95.04878013174425
+    },
+    {
+      "scenario": "phase-4k-c1",
+      "repeat": 4,
+      "clients": 1,
+      "generated_tokens": 943,
+      "sampled_seconds": 10.067451390001224,
+      "intervals": 39,
+      "aggregate_decode_tps": 93.66819500480203,
+      "mean_decode_tps_per_client": 93.66819500480203
+    },
+    {
+      "scenario": "phase-4k-c1",
+      "repeat": 5,
+      "clients": 1,
+      "generated_tokens": 944,
+      "sampled_seconds": 8.709238060000644,
+      "intervals": 34,
+      "aggregate_decode_tps": 108.39065294765065,
+      "mean_decode_tps_per_client": 108.39065294765065
+    },
+    {
+      "scenario": "concurrency-4k-c2",
+      "repeat": 1,
+      "clients": 2,
+      "generated_tokens": 1878,
+      "sampled_seconds": 15.623413057001017,
+      "intervals": 61,
+      "aggregate_decode_tps": 120.20420846253235,
+      "mean_decode_tps_per_client": 60.102104231266175
+    },
+    {
+      "scenario": "concurrency-4k-c2",
+      "repeat": 2,
+      "clients": 2,
+      "generated_tokens": 1913,
+      "sampled_seconds": 16.630153445999895,
+      "intervals": 65,
+      "aggregate_decode_tps": 115.03201135285617,
+      "mean_decode_tps_per_client": 57.51600567642809
+    },
+    {
+      "scenario": "concurrency-4k-c2",
+      "repeat": 3,
+      "clients": 2,
+      "generated_tokens": 1693,
+      "sampled_seconds": 15.096319479998783,
+      "intervals": 59,
+      "aggregate_decode_tps": 112.1465402373782,
+      "mean_decode_tps_per_client": 56.0732701186891
+    },
+    {
+      "scenario": "concurrency-4k-c3",
+      "repeat": 1,
+      "clients": 3,
+      "generated_tokens": 2577,
+      "sampled_seconds": 21.82688083200628,
+      "intervals": 85,
+      "aggregate_decode_tps": 118.06542674760769,
+      "mean_decode_tps_per_client": 39.355142249202565
+    },
+    {
+      "scenario": "concurrency-4k-c3",
+      "repeat": 2,
+      "clients": 3,
+      "generated_tokens": 2675,
+      "sampled_seconds": 22.00406947799638,
+      "intervals": 86,
+      "aggregate_decode_tps": 121.56842181737997,
+      "mean_decode_tps_per_client": 40.52280727245999
+    },
+    {
+      "scenario": "concurrency-4k-c3",
+      "repeat": 3,
+      "clients": 3,
+      "generated_tokens": 2731,
+      "sampled_seconds": 24.811931194002682,
+      "intervals": 97,
+      "aggregate_decode_tps": 110.06801440188231,
+      "mean_decode_tps_per_client": 36.68933813396077
+    },
+    {
+      "scenario": "concurrency-4k-c4",
+      "repeat": 1,
+      "clients": 4,
+      "generated_tokens": 3501,
+      "sampled_seconds": 29.419082406995585,
+      "intervals": 115,
+      "aggregate_decode_tps": 119.0043914886854,
+      "mean_decode_tps_per_client": 29.75109787217135
+    },
+    {
+      "scenario": "concurrency-4k-c4",
+      "repeat": 2,
+      "clients": 4,
+      "generated_tokens": 3406,
+      "sampled_seconds": 29.220602089997556,
+      "intervals": 114,
+      "aggregate_decode_tps": 116.56159546301411,
+      "mean_decode_tps_per_client": 29.14039886575353
+    },
+    {
+      "scenario": "concurrency-4k-c4",
+      "repeat": 3,
+      "clients": 4,
+      "generated_tokens": 3469,
+      "sampled_seconds": 31.421187259998987,
+      "intervals": 122,
+      "aggregate_decode_tps": 110.40321205227787,
+      "mean_decode_tps_per_client": 27.600803013069466
+    }
+  ]
+}
