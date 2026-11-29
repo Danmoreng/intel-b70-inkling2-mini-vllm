@@ -157,6 +157,9 @@ if [[ "$mode" == paged-fused || "$mode" == paged-batch ]]; then
         patch --silent --batch --fuzz=0 --output="$output/inkling2_batch_verify.sycl" "$staged" \
             "$PWD/patches/trellis-inkling-paged-verify.patch"
         staged="$output/inkling2_batch_verify.sycl"
+        patch --silent --batch --fuzz=0 --output="$output/inkling2_batch_verify_slm.sycl" "$staged" \
+            "$PWD/patches/trellis-inkling-paged-verify-slm.patch"
+        staged="$output/inkling2_batch_verify_slm.sycl"
     fi
     source_mount=(--mount "type=bind,source=$staged,target=/opt/trellis-serve/$source_file,readonly")
     check_args=(--fused-bias)

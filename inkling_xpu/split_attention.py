@@ -52,6 +52,8 @@ def merge_splits(partial, lse):
 
 
 def paged_splits(tokens, rows=1, *, candidate=False):
+    if OPTIMIZE_PAGED_VERIFY and 3 <= rows <= 8 and tokens >= 4096:
+        return 64
     if candidate and TUNE_CANDIDATE_SPLITS:
         if 6_144 <= tokens <= 12_288 and rows in _SHORT_PAGED_CANDIDATES:
             return _SHORT_PAGED_CANDIDATES[rows]

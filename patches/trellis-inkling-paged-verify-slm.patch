@@ -1,0 +1,145 @@
+--- a/inkling2_ops.sycl
++++ b/inkling2_ops.sycl
+@@ -798,7 +798,9 @@
+     return bits.template bit_cast_view<fp16>().read() * fp16(256.f);
+ }
+ 
+-template <int M, bool Local = false, bool Draft = false, bool Batched = false, bool FP8View = false> struct PagedXmx {
++template <int M, bool Local = false, bool Draft = false, bool Batched = false, bool FP8View = false,
++          bool SlmShare = false>
++struct PagedXmx {
+     const fp16 *q;
+     const uint8_t *k, *v;
+     const int *pages, *length, *positions;
+@@ -811,8 +813,11 @@
+ 
+     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+         constexpr int tiles = (3 * M + 7) / 8;
++        if constexpr (SlmShare) {
++            slm_init<8192>();
++        }
+         int id = it.get_global_id(0);
+-        int row0 = 0, R = 3 * M;
++        int row0 = 0, R = 3 * total_rows;
+         auto q = this->q;
+         auto k = this->k, v = this->v;
+         auto pages = this->pages, length = this->length, positions = this->positions;
+@@ -876,6 +881,38 @@
+                                   size_t(hk) * page_size * 256 + (index % page_size) / 16 * 4096;
+             }
+             simd<float, 128> score = 0;
++            if constexpr (SlmShare && !Local) {
++                for (int c = tile; c < 8; c += tiles) {
++                    simd<uint32_t, 64> k4 = xesimd::lsc_load_2d<uint32_t, 4, 16, 1, true, false,
++                                                                xesimd::cache_hint::cached,
++                                                                xesimd::cache_hint::cached>(
++                        reinterpret_cast<const uint32_t *>(k + base), 127, 15, token_stride - 1, c * 4, 0);
++                    simd<uint32_t, 128> k2;
++#pragma unroll
++                    for (int d = 0; d < 4; ++d) {
++                        simd<uint32_t, 16> four = k4.template select<16, 1>(d * 16);
++                        auto halves = four.template bit_cast_view<uint16_t>();
++                        simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
++                        simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
++                        auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
++                        k2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
++                        auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
++                        k2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                    }
++                    slm_block_store<uint32_t, 64>(c * 512, k2.template select<64, 1>(0));
++                    slm_block_store<uint32_t, 64>(c * 512 + 256, k2.template select<64, 1>(64));
++                }
++                barrier();
++#pragma unroll
++                for (int c = 0; c < 8; ++c) {
++                    simd<uint32_t, 128> k2;
++                    k2.template select<64, 1>(0) = slm_block_load<uint32_t, 64>(c * 512);
++                    k2.template select<64, 1>(64) = slm_block_load<uint32_t, 64>(c * 512 + 256);
++                    score = xmx::dpas<8, 8, float, float, fp16, fp16>(
++                        score, k2.template bit_cast_view<fp16>().read(),
++                        simd<fp16, 128>(Q.template select<128, 1>(c * 128)));
++                }
++            } else {
+ #pragma unroll
+             for (int c = 0; c < 8; ++c) {
+                 simd<uint32_t, 128> k2;
+@@ -921,6 +958,7 @@
+                     score, k2.template bit_cast_view<fp16>().read(),
+                     simd<fp16, 128>(Q.template select<128, 1>(c * 128)));
+             }
++            }
+             score *= LOG2E * 0.08838834764831844f;
+             simd<float, 8> alpha;
+             simd<fp16, 128> P;
+@@ -957,6 +995,39 @@
+                 m[row] = mx;
+             }
+             auto rescale = alpha.template replicate_vs_w_hs<8, 1, 16, 0>(0);
++            if constexpr (SlmShare && !Local) {
++                for (int c = tile; c < 8; c += tiles) {
++                    simd<uint8_t, 256> v4 = xesimd::lsc_load_2d<uint8_t, 16, 16, 1, false, true,
++                                                                xesimd::cache_hint::cached,
++                                                                xesimd::cache_hint::cached>(
++                        v + base, 127, 15, token_stride - 1, c * 16, 0);
++                    simd<uint32_t, 128> v2;
++#pragma unroll
++                    for (int d = 0; d < 4; ++d) {
++                        simd<uint32_t, 16> four =
++                            v4.template bit_cast_view<uint32_t>().template select<16, 1>(16 * d);
++                        auto halves = four.template bit_cast_view<uint16_t>();
++                        simd<uint16_t, 16> lo = halves.template select<16, 2>(0);
++                        simd<uint16_t, 16> hi = halves.template select<16, 2>(1);
++                        auto val_lo = from_e4m3<32>(lo.template bit_cast_view<uint8_t>().read());
++                        v2.template select<16, 1>(d * 32) = val_lo.template bit_cast_view<uint32_t>().read();
++                        auto val_hi = from_e4m3<32>(hi.template bit_cast_view<uint8_t>().read());
++                        v2.template select<16, 1>(d * 32 + 16) = val_hi.template bit_cast_view<uint32_t>().read();
++                    }
++                    slm_block_store<uint32_t, 64>(4096 + c * 512, v2.template select<64, 1>(0));
++                    slm_block_store<uint32_t, 64>(4096 + c * 512 + 256, v2.template select<64, 1>(64));
++                }
++                barrier();
++#pragma unroll
++                for (int c = 0; c < 8; ++c) {
++                    simd<uint32_t, 128> v2;
++                    v2.template select<64, 1>(0) = slm_block_load<uint32_t, 64>(4096 + c * 512);
++                    v2.template select<64, 1>(64) = slm_block_load<uint32_t, 64>(4096 + c * 512 + 256);
++                    simd<float, 128> acc = simd<float, 128>(O.template select<128, 1>(c * 128)) * rescale;
++                    O.template select<128, 1>(c * 128) =
++                        xmx::dpas<8, 8, float, float, fp16, fp16>(acc, v2.template bit_cast_view<fp16>().read(), P);
++                }
++            } else {
+ #pragma unroll
+             for (int c = 0; c < 8; ++c) {
+                 simd<uint32_t, 128> v2;
+@@ -1001,6 +1072,7 @@
+                 O.template select<128, 1>(c * 128) =
+                     xmx::dpas<8, 8, float, float, fp16, fp16>(acc, v2.template bit_cast_view<fp16>().read(), P);
+             }
++            }
+         }
+ #pragma unroll
+         for (int row = 0; row < 8; ++row) {
+@@ -1179,11 +1251,11 @@
+                 lse.numel() == int64_t(splits) * M * 24);
+     auto &queue = queue_of(q);
+     auto launch = [&]<int Rows>() {
+-        // The grouped launch was faster for four verification rows. Other
+-        // widths keep independent workgroups, especially the common width eight.
++        constexpr size_t tiles = (Rows * 3 + 7) / 8;
+         constexpr bool FP8View = Optimize && Rows != 3;
+-        constexpr bool TileGroup = Optimize && Rows == 4;
+-        fa::PagedXmx<Rows, false, false, false, FP8View> kern{reinterpret_cast<const sycl::half *>(q.data_ptr()),
++        constexpr bool SlmShare = Optimize && tiles >= 2;
++        constexpr bool TileGroup = SlmShare;
++        fa::PagedXmx<Rows, false, false, false, FP8View, SlmShare> kern{reinterpret_cast<const sycl::half *>(q.data_ptr()),
+                                 reinterpret_cast<const uint8_t *>(k.data_ptr()),
+                                 reinterpret_cast<const uint8_t *>(v.data_ptr()),
+                                 pages.data_ptr<int>(),
+@@ -1200,7 +1272,6 @@
+                                 int(k.stride(2)),
+                                 int(table.size(2)),
+                                 packed};
+-        constexpr size_t tiles = (Rows * 3 + 7) / 8;
+         const size_t n = splits * 8 * tiles;
+         queue.submit([&](sycl::handler &h) { h.parallel_for(sycl::nd_range<1>(n, TileGroup ? tiles : 1), kern); });
+     };
