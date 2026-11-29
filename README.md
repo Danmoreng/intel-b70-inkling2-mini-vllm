@@ -13,9 +13,21 @@ Run **Inkling 2 Mini on one 32 GB Intel Arc Pro B70** with a **262,144-token con
 | Serving | Two active requests in the Observatory, up to four in the standalone worker. Prefill chunks of 6,144 tokens and up to seven DSpark proposals per request per round. |
 | API | Chat, images, streamed tool calls and completions at `http://127.0.0.1:8093/v1`. Model ID `inkling2-mini-exl3-b70`. |
 
+## Long-context performance at 180 W
+
+On the 29 November 2026 optimized EXL3 stack (adaptive DSpark-7, compact 128-GRF EXL3 verification, streaming XMX INT8 dense/DSpark projections, native SYCL Markov proposer and top-256 shortlist, and SLM-shared XMX attention), a single client sweeps coding prompts from **2,048** up to **261,120 input tokens** (`+1,024` output = exact **262,144** window) at **180 W** on the two-slot vision-enabled worker:
+
+- **Adaptive DSpark-7 decode (`T=0.6`, 1,024 tokens, 2-seed mean):** **165.9 tok/s** at 4K, **161.1 tok/s** at 8K, **134.4 tok/s** at 64K (**134.3 tok/s** across a 6-seed Django/SymPy 64K suite, **137.4 tok/s** warmed), **122.1 tok/s** at 128K and **115.7 tok/s** at 256K (**1.6×–2.65×** faster than ordinary decode).
+- **Ordinary decode (no drafter):** **70.8 tok/s** at 2K, **69.2 tok/s** at 8K, **60.3 tok/s** at 64K, **53.1 tok/s** at 128K and **43.6 tok/s** at 256K.
+- **Cold prefill & prefix reuse:** **3,566 tok/s** at 2K, **2,997 tok/s** at 64K and **2,141 tok/s** at 256K; warm prefix hits return the first token in **8–153 ms** across the entire 2K–256K range.
+
+![Inkling 2 Mini long-context coding throughput at 180 W across 2K to 256K tokens: cold prefill, adaptive DSpark-7 vs. ordinary decode, warm prefix TTFT and decode energy.](benchmarks/2026-11-29/context-sweep-180w.png)
+
+[29 Nov 2026 context sweep, optimization breakdown and 64K Pi verification](benchmarks/2026-11-29/README.md) · [Earlier 23 Nov single-slot Qwen comparison](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
+
 ## Concurrent serving at 180 W
 
-The Observatory serves **two requests at once** with adaptive DSpark B7. Additional arrivals queue until a slot and sufficient KV cache are available. The table shows how decode scales on a worker configured with four slots. Rates are output tokens per second, measured only while every request is decoding.
+The Observatory serves **two requests at once** with adaptive DSpark B7. Additional arrivals queue until a slot and sufficient KV cache are available. The 23 November scaling study below shows how decode scales on a worker configured with four slots (measured before the 29 November kernel optimizations). Rates are output tokens per second, measured only while every request is decoding.
 
 | Active requests | DSpark B7 total | Per request | Total vs. 1 | Ordinary total | Per request | Total vs. 1 |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -29,14 +41,6 @@ The Observatory serves **two requests at once** with adaptive DSpark B7. Additio
 On the deployed two-slot worker, the same DSpark replay reached **80.7 tok/s** for one request and **93.6 tok/s combined** for two (**46.8 tok/s per request**, 1.16× the single-request throughput). Open circles mark this retest.
 
 Each request used a nominal 4K code-review prompt and generated 1,024 sampled tokens. Values are medians of five measured waves at one request and three at each higher concurrency. [Measurement method, per-wave data and reproduction commands](benchmarks/2026-11-23/batching/README.md)
-
-## Long-context performance at 180 W
-
-One client reviewed frozen source files and generated 1,024 tokens per request. At **77,274 actual input tokens**, the median was **2,822 input tok/s** and **74.5 output tok/s**. The longest request in the sweep took **230,861 input tokens** and reached **51.1 output tok/s**. The chart gives the actual Inkling token count beneath each reference budget.
-
-![Inkling single-client context sweep at 180 W. Cold prefill, active decode, first-token latency and repeated prefix hits across nine prompt sizes.](benchmarks/2026-11-23/serving/inkling-single-client-sweep.png)
-
-The earlier single-slot serving benchmark covers 20 scenarios and 124 requests, including concurrent clients. A separate capacity check filled the full window with 262,016 input and 128 output tokens. [Full serving results and Qwen comparison](benchmarks/2026-11-23/serving/README.md) · [Maximum-context check](benchmarks/2026-11-23/prefill-180w/README.md) · [Prefix-cache fix](benchmarks/2026-11-23/prefix-cache/README.md)
 
 ## Peak throughput at 230 W
 
@@ -52,13 +56,14 @@ From the repository root, build and check the kernels once, then launch the opti
 bash scripts/check-sycl.sh
 bash scripts/check-sycl.sh exl3
 INKLING2_EXL3_TILE_ROWS=32 bash scripts/check-sycl.sh exl3 --tokens 256 512
-INKLING2_EXL3_TILE_ROWS=32-64 bash scripts/check-sycl.sh exl3 --small-dpas --tokens 4 7 8 47 2047 2048 2129 6144
+INKLING2_EXL3_TILE_ROWS=32-64-mcg-m4 bash scripts/check-sycl.sh exl3 --small-dpas --tokens 1 2 3 4 8 47 2047 2048 2129 6144
 bash scripts/check-sycl.sh paged-fused
 bash scripts/check-sycl.sh paged-batch
 bash scripts/build-loop-control.sh
 
 INKLING2_MAX_SEQS=2 INKLING2_PREFILL_PROFILE=optimized INKLING2_VISION=1 INKLING2_VISION_FUSED_QKV=1 \
-  bash scripts/serve-coding-agent.sh dspark
+  INKLING2_PAGED_VERIFY_OPTIMIZED=1 INKLING2_FUSE_PAGED_GATE=1 INKLING2_DSPARK_SPLIT_CANDIDATES=1 \
+  INKLING2_DRAFT_PREFILL_TAPS=1 bash scripts/serve-coding-agent.sh dspark
 ```
 
 Once the server is ready, check it from a second terminal.

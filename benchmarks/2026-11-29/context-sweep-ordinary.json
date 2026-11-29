@@ -1,0 +1,155 @@
+[
+  {
+    "label": "2K",
+    "prompt_tokens": 2048,
+    "output_tokens": 256,
+    "cold_prefill_tps": 3600.9197613931588,
+    "cold_ttft_s": 0.5727214899961837,
+    "warm_ttft_s": 0.007512209005653858,
+    "cached_tokens": 2032,
+    "decode_tps": 70.75533887820599,
+    "decode_tps_runs": [
+      70.75533887820599
+    ],
+    "round_ms": 14.133209109793683,
+    "mean_acceptance": 0.0,
+    "watts": 179.63267437041975,
+    "joules_per_token": 2.5384541689205995
+  },
+  {
+    "label": "4K",
+    "prompt_tokens": 4096,
+    "output_tokens": 256,
+    "cold_prefill_tps": 3552.013180909856,
+    "cold_ttft_s": 1.1587197589979041,
+    "warm_ttft_s": 0.009531183997751214,
+    "cached_tokens": 4080,
+    "decode_tps": 70.20535690756006,
+    "decode_tps_runs": [
+      70.20535690756006
+    ],
+    "round_ms": 14.243927301967965,
+    "mean_acceptance": 0.0,
+    "watts": 179.3911692985052,
+    "joules_per_token": 2.554042023319266
+  },
+  {
+    "label": "8K",
+    "prompt_tokens": 8192,
+    "output_tokens": 256,
+    "cold_prefill_tps": 2894.503738855245,
+    "cold_ttft_s": 2.8382900590004283,
+    "warm_ttft_s": 0.011363668003468774,
+    "cached_tokens": 8176,
+    "decode_tps": 69.21513010033794,
+    "decode_tps_runs": [
+      69.21513010033794
+    ],
+    "round_ms": 14.447708160778527,
+    "mean_acceptance": 0.0,
+    "watts": 179.5633462449478,
+    "joules_per_token": 2.592348036701573
+  },
+  {
+    "label": "16K",
+    "prompt_tokens": 16384,
+    "output_tokens": 256,
+    "cold_prefill_tps": 3396.742051516395,
+    "cold_ttft_s": 4.836417975995573,
+    "warm_ttft_s": 0.017537861996970605,
+    "cached_tokens": 16368,
+    "decode_tps": 67.4749950924766,
+    "decode_tps_runs": [
+      67.4749950924766
+    ],
+    "round_ms": 14.820304894123646,
+    "mean_acceptance": 0.0,
+    "watts": 179.87014596024278,
+    "joules_per_token": 2.6619448898344236
+  },
+  {
+    "label": "32K",
+    "prompt_tokens": 32768,
+    "output_tokens": 256,
+    "cold_prefill_tps": 3241.9603034264064,
+    "cold_ttft_s": 10.134124314994551,
+    "warm_ttft_s": 0.030092016997514293,
+    "cached_tokens": 32752,
+    "decode_tps": 65.01857804513557,
+    "decode_tps_runs": [
+      65.01857804513557
+    ],
+    "round_ms": 15.380219470592007,
+    "mean_acceptance": 0.0,
+    "watts": 180.06204507871823,
+    "joules_per_token": 2.760810160279469
+  },
+  {
+    "label": "64K",
+    "prompt_tokens": 65536,
+    "output_tokens": 256,
+    "cold_prefill_tps": 3019.1299227227314,
+    "cold_ttft_s": 21.747558104005293,
+    "warm_ttft_s": 0.046127053996315226,
+    "cached_tokens": 65520,
+    "decode_tps": 60.28863423379448,
+    "decode_tps_runs": [
+      60.28863423379448
+    ],
+    "round_ms": 16.58687433724374,
+    "mean_acceptance": 0.0,
+    "watts": 180.08230617655124,
+    "joules_per_token": 2.9735230275283895
+  },
+  {
+    "label": "128K",
+    "prompt_tokens": 131072,
+    "output_tokens": 256,
+    "cold_prefill_tps": 2651.6513908768648,
+    "cold_ttft_s": 49.502166302998376,
+    "warm_ttft_s": 0.0869753880033386,
+    "cached_tokens": 131056,
+    "decode_tps": 53.092346746646186,
+    "decode_tps_runs": [
+      53.092346746646186
+    ],
+    "round_ms": 18.83510640002308,
+    "mean_acceptance": 0.0,
+    "watts": 180.22943170106925,
+    "joules_per_token": 3.3665469495573483
+  },
+  {
+    "label": "192K",
+    "prompt_tokens": 196608,
+    "output_tokens": 256,
+    "cold_prefill_tps": 2375.309558464128,
+    "cold_ttft_s": 82.88415292699938,
+    "warm_ttft_s": 0.13480549700034317,
+    "cached_tokens": 196592,
+    "decode_tps": 47.677650841741404,
+    "decode_tps_runs": [
+      47.677650841741404
+    ],
+    "round_ms": 20.974187745099805,
+    "mean_acceptance": 0.0,
+    "watts": 180.5733459754619,
+    "joules_per_token": 3.740139746922011
+  },
+  {
+    "label": "256K",
+    "prompt_tokens": 261120,
+    "output_tokens": 256,
+    "cold_prefill_tps": 2148.7302221590057,
+    "cold_ttft_s": 121.65845978800644,
+    "warm_ttft_s": 0.1576948900037678,
+    "cached_tokens": 261104,
+    "decode_tps": 43.6051049451598,
+    "decode_tps_runs": [
+      43.6051049451598
+    ],
+    "round_ms": 22.933094674526192,
+    "mean_acceptance": 0.0,
+    "watts": 180.14998541233115,
+    "joules_per_token": 4.079543624609048
+  }
+]
