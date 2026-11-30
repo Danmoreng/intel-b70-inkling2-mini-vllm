@@ -25,11 +25,11 @@ On the 29 November 2026 optimized EXL3 stack (adaptive DSpark-7, compact 128-GRF
 
 ### R12 single-client replay at 180 W
 
-The optimized build replayed the frozen R12 source-review requests at three context points with one slot, `T=1.0`, and 1,024 generated tokens per request. The chart shows the medians at the actual Inkling input lengths, with one observation at 230,861 tokens.
+The full R12 sweep replayed 37 frozen source-review requests across nine context groups with one slot, `T=1.0`, and 1,024 generated tokens per request. The upper panel shows median cold prefill on 30 November. The lower panel compares active decode with the archived 23 November build (gray) on the same requests. Actual Inkling input counts span 625 to 230,861 tokens, with one observation at the longest context.
 
-![Cold prefill and active decode on the optimized Inkling build at 9,526, 77,274 and 230,861 input tokens.](benchmarks/2026-11-29/r12-single-client.png)
+![Cold prefill and active decode versus actual input length on the 30 November Inkling build, with the 23 November R12 decode baseline in gray.](benchmarks/2026-11-30/r12-single-client.png)
 
-[Per-request measurements](benchmarks/2026-11-29/r12-single-client.json) · [R12 pilot setup](benchmarks/2026-11-29/README.md#r12-single-client-pilot)
+[Full R12 sweep and method](benchmarks/2026-11-30/README.md) · [Per-request measurements](benchmarks/2026-11-30/r12-single-client.json)
 
 ## Concurrent serving at 180 W
 

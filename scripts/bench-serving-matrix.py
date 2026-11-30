@@ -107,6 +107,8 @@ def main():
                         help="Replay the archived single-client context sweep, including its warmups.")
     parser.add_argument("--scenario", action="append", default=[], metavar="NAME",
                         help="Limit --single-client-sweep to the named R12 scenarios, in archive order.")
+    parser.add_argument("--record-empty-output", action="store_true",
+                        help="Record empty visible replies in a context sweep; exclude them from reported rates.")
     parser.add_argument("--batching-slots", choices=(2, 4), type=int,
                         help="Worker slots for the 4K sweep (default: 4).")
     subset.add_argument(
@@ -122,6 +124,8 @@ def main():
         parser.error("--batching-slots requires --batching-4k")
     if args.scenario and not args.single_client_sweep:
         parser.error("--scenario requires --single-client-sweep")
+    if args.record_empty_output and not args.single_client_sweep:
+        parser.error("--record-empty-output requires --single-client-sweep")
     slots = (args.batching_slots or 4) if args.batching_4k else 1
     for filename, expected in PINNED.items():
         if hashlib.sha256((args.reference_repo / filename).read_bytes()).hexdigest() != expected:
@@ -132,7 +136,19 @@ def main():
     )
     bench = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = bench
-    spec.loader.exec_module(bench)
+    if args.record_empty_output:
+        # Keep the pinned harness and its token, finish-reason and counter checks.
+        # Record this one outcome so later scenarios can still run.
+        source = Path(spec.origin).read_text()
+        empty_check = (
+            '    if not summary["all_outputs_nonempty"]:\n'
+            '        raise RuntimeError("one or more responses were empty")\n'
+        )
+        if source.count(empty_check) != 1:
+            raise ValueError("Expected the pinned visible-output check")
+        exec(compile(source.replace(empty_check, ""), spec.origin, "exec"), bench.__dict__)
+    else:
+        spec.loader.exec_module(bench)
     if args.ordinary:
         # The pinned speculative-round estimator divides by the proposal width.
         # Ordinary decode has no such estimator. run_once still computes all
@@ -193,6 +209,7 @@ def main():
         "reasoning_effort": "none",
         "thinking_token_budget": 0,
         "scenarios": [case.name for case in cases],
+        "record_empty_output": args.record_empty_output,
     }
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
     for case in cases:
@@ -215,6 +232,8 @@ def main():
                 )
                 if row["preemptions"] or any(r["reasoning_chars"] for r in row["requests"]):
                     raise RuntimeError("Unexpected preemption or reasoning text")
+                if not row["all_outputs_nonempty"]:
+                    print(f"Recorded empty visible reply for {case.name} repeat {rep + 1}", flush=True)
                 if args.batching_4k and not all(row[key] for key in (
                     "all_outputs_nonempty", "all_prompt_counts_match", "all_completion_counts_exact",
                     "all_finish_reasons_length", "admission_expectation_met"

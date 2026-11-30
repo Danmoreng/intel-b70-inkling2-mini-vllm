@@ -41,7 +41,7 @@ def require(check, message):
         raise ValueError(message)
 
 
-def read_wave(folder):
+def read_wave(folder, *, allow_empty_output=False):
     wave = load_json(folder / "summary.json")
     case = wave["scenario"]
     requests = wave["requests"]
@@ -53,10 +53,10 @@ def read_wave(folder):
         and wave["requested_prompt_tokens"] == wave["logical_prompt_tokens_observed"]
         and wave["preemptions"] == 0
         and wave["admission_expectation_met"]
+        and (allow_empty_output or wave["all_outputs_nonempty"])
         and all(
             wave[k]
             for k in (
-                "all_outputs_nonempty",
                 "all_prompt_counts_match",
                 "all_completion_counts_exact",
                 "all_finish_reasons_length",
@@ -77,12 +77,13 @@ def read_wave(folder):
     result["stream_events"] = [r["events"] for r in requests]
     result["ttft_s"] = median(result["client_ttft_s"])
     result["client_prompt_tokens"] = [r["usage"]["prompt_tokens"] for r in requests]
+    result["visible_output"] = all(r["content_chars"] > 0 for r in requests)
     result["source_sha256"] = []
     settings = []
     for i, request in enumerate(requests, 1):
         require(
             request["finish_reason"] == "length"
-            and request["content_chars"] > 0
+            and (allow_empty_output or request["content_chars"] > 0)
             and request["usage"]["completion_tokens"] == 1024
             and not request["reasoning_chars"]
             and request["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0,
@@ -209,7 +210,9 @@ def matched_single_client(baseline, current):
         "The reference, checkpoint or serving settings differ",
     )
     old = archive["measured"]["Inkling"]
-    new = [read_wave(p.parent) for p in sorted((current / "matrix").glob("*/summary.json"))]
+    allow_empty = manifest.get("record_empty_output", False)
+    new = [read_wave(p.parent, allow_empty_output=allow_empty)
+           for p in sorted((current / "matrix").glob("*/summary.json"))]
     selected = set(manifest["scenarios"])
     require(selected and selected == {r["scenario"] for r in new}, "The measured scenarios differ from the manifest")
     require(set(context(new)) == {pair for pair in context(old) if pair[1] in selected},
@@ -247,17 +250,22 @@ def matched_single_client_table(data):
         "",
         f"Inkling revisions `{data['before_revision'][:7]}` and `{data['after_revision'][:7]}` on one Arc Pro B70.",
         "Both use the frozen R12 requests, one slot, `T=1.0`, `top_p=0.95`, `top_k=20` and 1,024 output tokens.",
-        "Each row shows the median across the paired waves. Every measured prompt was uncached.",
+        "The rates are medians across pairs with visible output. Empty replies are kept in the raw data.",
+        "Every measured prompt was uncached.",
         "",
-        "| R12 case | Pairs | Actual Inkling input tokens, median | Cold prefill before → after | Decode before → after |",
+        "| R12 case | Pairs with visible output / run | Actual Inkling input tokens, median | Cold prefill before → after | Decode before → after |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for _, name in context(waves):
         pairs = [p for p in data["pairs"] if p["before"]["scenario"] == name]
-        before, after = ([p[side] for p in pairs] for side in ("before", "after"))
-        prefill = f"{mid(before, 'prefill_tps'):,.0f} → {mid(after, 'prefill_tps'):,.0f} tok/s"
-        decode = f"{mid(before, 'decode_tps'):.2f} → {mid(after, 'decode_tps'):.2f} tok/s"
-        lines.append(f"| {name} | {len(pairs)} | {mid(before, 'prompt_tokens'):,.0f} | {prefill} | {decode} |")
+        eligible = [p for p in pairs if p["after"]["visible_output"]]
+        before = [p["before"] for p in eligible]
+        after = [p["after"] for p in eligible]
+        tokens = mid(before or [p["before"] for p in pairs], "prompt_tokens")
+        token_label = f"{tokens:,.1f}".removesuffix(".0")
+        prefill = f"{mid(before, 'prefill_tps'):,.0f} → {mid(after, 'prefill_tps'):,.0f} tok/s" if eligible else "—"
+        decode = f"{mid(before, 'decode_tps'):.2f} → {mid(after, 'decode_tps'):.2f} tok/s" if eligible else "—"
+        lines.append(f"| {name} | {len(eligible)} / {len(pairs)} | {token_label} | {prefill} | {decode} |")
     return "\n".join(lines) + "\n"
 
 
@@ -559,7 +567,7 @@ def main():
         (args.output / "matched-waves.json").write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
         (args.output / "matched-measurements.md").write_text(matched_single_client_table(data))
         fields = ("scenario", "repeat", "prompt_tokens", "output_tokens", "prefill_tps", "decode_tps", "ttft_s",
-                  "draft_tokens", "accepted_tokens", "source_sha256", "workload_sha256")
+                  "draft_tokens", "accepted_tokens", "source_sha256", "workload_sha256", "visible_output")
         current = {
             "recipe_revision": data["after_revision"],
             "reference_revision": data["reference"],
